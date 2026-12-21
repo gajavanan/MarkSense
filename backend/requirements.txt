@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg2-binary
+pydantic
+pydantic-settings
+python-jose[cryptography]
+bcrypt==4.0.1
+redis
+pytest
+httpx
+fpdf2
+
+google-genai>=1.0.0
+python-dotenv>=1.0.0
+python-multipart>=0.0.9

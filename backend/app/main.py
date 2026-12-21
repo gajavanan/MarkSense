@@ -1,0 +1,78 @@
+from contextlib import asynccontextmanager
+from pathlib import Path
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import inspect, text
+
+load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env")
+
+from app.config import settings
+from app.database import Base, engine, SessionLocal
+from app.seed import seed_database
+from app.routers import auth, admin, teacher, student, ai
+
+
+def _ensure_evaluation_columns():
+    """Safely add new evaluation columns to existing databases without dropping data."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    alters = []
+
+    if "attempts" in tables:
+        att_cols = {c["name"] for c in inspector.get_columns("attempts")}
+        if "eval_status" not in att_cols:
+            alters.append("ALTER TABLE attempts ADD COLUMN eval_status VARCHAR DEFAULT 'PENDING_AI_EVAL'")
+
+    if "question_marks" in tables:
+        qm_cols = {c["name"] for c in inspector.get_columns("question_marks")}
+        if "ai_suggested_marks" not in qm_cols:
+            alters.append("ALTER TABLE question_marks ADD COLUMN ai_suggested_marks FLOAT")
+        if "ai_confidence" not in qm_cols:
+            alters.append("ALTER TABLE question_marks ADD COLUMN ai_confidence INTEGER")
+        if "ai_confidence_label" not in qm_cols:
+            alters.append("ALTER TABLE question_marks ADD COLUMN ai_confidence_label VARCHAR")
+        if "ai_step_breakdown" not in qm_cols:
+            alters.append("ALTER TABLE question_marks ADD COLUMN ai_step_breakdown JSON")
+        if "ai_feedback" not in qm_cols:
+            alters.append("ALTER TABLE question_marks ADD COLUMN ai_feedback TEXT")
+
+    if alters:
+        with engine.begin() as conn:
+            for stmt in alters:
+                conn.execute(text(stmt))
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    _ensure_evaluation_columns()
+    db = SessionLocal()
+    try:
+        seed_database(db)
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(title="MarkSense API", version="1.0.0", lifespan=lifespan)
+
+origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins or ["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(auth.router, prefix="/api/v1")
+app.include_router(admin.router, prefix="/api/v1")
+app.include_router(teacher.router, prefix="/api/v1")
+app.include_router(student.router, prefix="/api/v1")
+app.include_router(ai.router, prefix="/api/v1")
+
+
+@app.get("/api/v1/health")
+def health():
+    return {"status": "ok", "service": "marksense-backend"}

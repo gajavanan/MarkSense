@@ -1,0 +1,117 @@
+/* MarkSense Curated Theme & Background System */
+
+:root,
+.theme-academic-mesh {
+  --bg-canvas: linear-gradient(135deg, #f8fafc 0%, rgba(238, 242, 255, 0.65) 50%, rgba(240, 249, 255, 0.75) 100%);
+  --bg-card: rgba(255, 255, 255, 0.96);
+  --bg-card-subtle: #f8fafc;
+  --border-card: rgba(226, 232, 240, 0.85);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --input-bg: #ffffff;
+  --input-border: #cbd5e1;
+}
+
+.theme-warm-paper {
+  --bg-canvas: #FAF7F2;
+  --bg-card: #FFFDF9;
+  --bg-card-subtle: #F5F0E6;
+  --border-card: rgba(231, 229, 228, 0.9);
+  --text-primary: #1c1917;
+  --text-secondary: #57534e;
+  --input-bg: #FFFDF9;
+  --input-border: #d6d3d1;
+}
+
+.theme-cool-focus {
+  --bg-canvas: linear-gradient(135deg, #f8fafc 0%, rgba(240, 253, 250, 0.55) 50%, rgba(236, 254, 255, 0.65) 100%);
+  --bg-card: rgba(255, 255, 255, 0.96);
+  --bg-card-subtle: #f0fdfa;
+  --border-card: rgba(204, 251, 241, 0.9);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --input-bg: #ffffff;
+  --input-border: #cbd5e1;
+}
+
+.theme-midnight-dark {
+  --bg-canvas: #020617;
+  --bg-card: #0f172a;
+  --bg-card-subtle: #1e293b;
+  --border-card: #1e293b;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --input-bg: #1e293b;
+  --input-border: #334155;
+}
+
+body {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  transition: background 0.25s ease, color 0.2s ease;
+}
+
+/* Warm Paper subtle surface polish */
+.theme-warm-paper .bg-white {
+  background-color: var(--bg-card) !important;
+  border-color: var(--border-card);
+}
+
+/* Academic Mesh & Cool Focus elevated glass cards */
+.theme-academic-mesh .bg-white,
+.theme-cool-focus .bg-white {
+  background-color: var(--bg-card);
+  backdrop-filter: blur(4px);
+}
+
+/* Midnight Dark high-contrast surface, table, input, and banner overrides */
+.theme-midnight-dark .bg-white {
+  background-color: var(--bg-card) !important;
+  border-color: var(--border-card) !important;
+}
+
+.theme-midnight-dark .bg-slate-50,
+.theme-midnight-dark .bg-slate-50\/70,
+.theme-midnight-dark .bg-slate-50\/60,
+.theme-midnight-dark .bg-slate-50\/40,
+.theme-midnight-dark .bg-slate-100 {
+  background-color: #1e293b !important;
+}
+
+.theme-midnight-dark .border-slate-200,
+.theme-midnight-dark .border-slate-100,
+.theme-midnight-dark .border-slate-300 {
+  border-color: #334155 !important;
+}
+
+.theme-midnight-dark .text-slate-900,
+.theme-midnight-dark .text-slate-800 {
+  color: #f1f5f9 !important;
+}
+
+.theme-midnight-dark .text-slate-700,
+.theme-midnight-dark .text-slate-600 {
+  color: #cbd5e1 !important;
+}
+
+.theme-midnight-dark .text-slate-500,
+.theme-midnight-dark .text-slate-400 {
+  color: #94a3b8 !important;
+}
+
+.theme-midnight-dark input:not([type='checkbox']):not([type='radio']),
+.theme-midnight-dark select,
+.theme-midnight-dark textarea {
+  background-color: var(--input-bg) !important;
+  color: #f8fafc !important;
+  border-color: var(--input-border) !important;
+}
+
+.theme-midnight-dark table thead {
+  background-color: #1e293b !important;
+  color: #e2e8f0 !important;
+}
+
+.theme-midnight-dark table tbody tr:hover {
+  background-color: rgba(30, 41, 59, 0.7) !important;
+}

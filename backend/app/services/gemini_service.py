@@ -1,0 +1,472 @@
+import json
+import os
+import time
+from typing import Any, Dict, List, Optional
+
+from app.ai_evaluator import confidence_label, evaluate_question_rubric, round_half
+
+PLACEHOLDER_KEY = "your_gemini_api_key_here"
+
+
+def get_gemini_model() -> str:
+    return (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+
+
+def get_gemini_api_key() -> str:
+    return (os.getenv("GEMINI_API_KEY") or "").strip()
+
+
+def is_gemini_configured() -> bool:
+    key = get_gemini_api_key()
+    return bool(key and key != PLACEHOLDER_KEY)
+
+
+def get_genai_client():
+    if not is_gemini_configured():
+        return None
+    from google import genai
+
+    return genai.Client(api_key=get_gemini_api_key())
+
+
+def _generate_json(contents: Any) -> Optional[Any]:
+    client = get_genai_client()
+    if client is None:
+        return None
+    from google.genai import types
+
+    res = client.models.generate_content(
+        model=get_gemini_model(),
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+        ),
+    )
+    text = (res.text or "").strip()
+    if not text:
+        return None
+    return json.loads(text)
+
+
+def _normalize_marks_and_type(raw_type: str) -> tuple[str, int]:
+    t = str(raw_type or "SHORT").upper()
+    if "MCQ" in t or t == "1-MARK":
+        return "MCQ", 1
+    if "LONG" in t or "4-MARK" in t or "5-MARK" in t:
+        return "LONG", 4
+    return "SHORT", 2
+
+
+def _ensure_marking_scheme_sum(scheme: Any, marks: float) -> List[Dict[str, Any]]:
+    steps: List[Dict[str, Any]] = []
+    if isinstance(scheme, list):
+        for idx, item in enumerate(scheme, start=1):
+            if isinstance(item, dict):
+                label = str(item.get("step") or item.get("criterion") or f"Step {idx}").strip()
+                m = round_half(float(item.get("marks") or 0.0))
+                steps.append({"step": label, "marks": m})
+            elif isinstance(item, str) and item.strip():
+                steps.append({"step": item.strip(), "marks": 0.0})
+
+    if not steps:
+        if marks <= 1:
+            steps = [{"step": "Correct option selected", "marks": 1.0}]
+        elif marks <= 2:
+            steps = [
+                {"step": "Formula / concept setup", "marks": 0.5},
+                {"step": "Substitution & calculation", "marks": 1.0},
+                {"step": "Final answer & SI units", "marks": 0.5},
+            ]
+        else:
+            steps = [
+                {"step": "Formula / theorem statement", "marks": 1.0},
+                {"step": "Substitution & intermediate derivation", "marks": 2.0},
+                {"step": "Final answer & units", "marks": 1.0},
+            ]
+
+    total = round_half(sum(s["marks"] for s in steps))
+    if abs(total - marks) > 0.01:
+        rem = round_half(marks)
+        per = max(0.5, round_half(rem / len(steps)))
+        for idx, s in enumerate(steps):
+            if idx == len(steps) - 1:
+                s["marks"] = max(0.0, round_half(rem))
+            else:
+                alloc = min(per, max(0.0, round_half(rem)))
+                s["marks"] = alloc
+                rem = round_half(rem - alloc)
+    return steps
+
+
+def extract_syllabus_with_gemini(
+    file_bytes: Optional[bytes],
+    filename: str,
+    mime_type: str,
+    board: str,
+    class_name: str,
+    subject: str,
+    academic_year: str,
+) -> Dict[str, Any]:
+    prompt = (
+        f"Extract the structured {board} {class_name} {subject} syllabus for academic year {academic_year} "
+        f"from the uploaded document ({filename}). Return ONLY valid JSON with keys: "
+        '{"board": str, "class_name": str, "subject": str, "academic_year": str, '
+        '"chapters": [{"id": str, "name": str, "weightage_percent": int, "is_core": bool, '
+        '"topics": [str], "subtopics": [str]}]}.'
+    )
+
+    if is_gemini_configured():
+        try:
+            from google.genai import types
+
+            parts: List[Any] = [prompt]
+            if file_bytes:
+                if mime_type in {"application/pdf", "image/png", "image/jpeg", "image/jpg"}:
+                    parts.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+                else:
+                    text_excerpt = file_bytes.decode("utf-8", errors="ignore")[:12000]
+                    parts.append(f"Document Text:\n{text_excerpt}")
+            parsed = _generate_json(parts)
+            if isinstance(parsed, dict) and parsed.get("chapters"):
+                parsed["provider"] = "gemini"
+                return parsed
+        except Exception:
+            pass
+
+    # Fallback CBSE Class 10 deterministic syllabus
+    math_chapters = [
+        {"id": "CH_M1", "name": "1. Real Numbers", "weightage_percent": 10, "is_core": False, "topics": ["Fundamental Theorem of Arithmetic", "Irrational Numbers Proof"], "subtopics": ["HCF & LCM", "Prime Factorisation"]},
+        {"id": "CH_M2", "name": "2. Polynomials", "weightage_percent": 10, "is_core": True, "topics": ["Zeroes of a Polynomial", "Relationship Between Zeroes and Coefficients"], "subtopics": ["Quadratic Polynomials"]},
+        {"id": "CH_M3", "name": "3. Pair of Linear Equations", "weightage_percent": 15, "is_core": True, "topics": ["Substitution Method", "Elimination Method", "Word Problems"], "subtopics": ["Consistency Conditions"]},
+        {"id": "CH_M4", "name": "4. Quadratic Equations", "weightage_percent": 18, "is_core": True, "topics": ["Factorisation (Splitting Middle Term)", "Quadratic Formula", "Nature of Roots"], "subtopics": ["Discriminant D = b^2 - 4ac"]},
+        {"id": "CH_M5", "name": "5. Arithmetic Progressions", "weightage_percent": 14, "is_core": True, "topics": ["nth Term of an AP", "Sum of First n Terms"], "subtopics": ["Common Difference"]},
+        {"id": "CH_M6", "name": "6. Triangles", "weightage_percent": 18, "is_core": False, "topics": ["Basic Proportionality Theorem (Thales)", "Similarity & Geometry"], "subtopics": ["AAA, SAS, SSS Criteria"]},
+        {"id": "CH_M7", "name": "7. Coordinate Geometry", "weightage_percent": 15, "is_core": False, "topics": ["Distance Formula", "Section Formula"], "subtopics": ["Midpoint Formula"]},
+    ]
+    sci_chapters = [
+        {"id": "CH_S1", "name": "1. Chemical Reactions and Equations", "weightage_percent": 16, "is_core": True, "topics": ["Balancing Chemical Equations", "Chemical Reactions & Equations", "Redox Reactions"], "subtopics": ["Combination & Decomposition"]},
+        {"id": "CH_S2", "name": "2. Acids, Bases and Salts", "weightage_percent": 16, "is_core": True, "topics": ["Acids, Bases and Salts", "pH Scale & Importance", "Baking Soda & Plaster of Paris"], "subtopics": ["Neutralisation"]},
+        {"id": "CH_S3", "name": "3. Metals and Non-metals", "weightage_percent": 14, "is_core": False, "topics": ["Reactivity Series", "Ionic Bond Formation", "Corrosion"], "subtopics": ["Roasting & Calcination"]},
+        {"id": "CH_S4", "name": "4. Carbon and Its Compounds", "weightage_percent": 16, "is_core": False, "topics": ["Covalent Bonding", "Homologous Series", "Ethanol & Ethanoic Acid"], "subtopics": ["IUPAC Nomenclature"]},
+        {"id": "CH_S5", "name": "5. Life Processes", "weightage_percent": 20, "is_core": True, "topics": ["Autotrophic & Heterotrophic Nutrition", "Human Respiratory System", "Excretion in Humans"], "subtopics": ["Nephron & Double Circulation"]},
+        {"id": "CH_S6", "name": "6. Electricity", "weightage_percent": 18, "is_core": True, "topics": ["Ohm's Law & Resistance", "Series & Parallel Resistors", "Heating Effect & Electric Power"], "subtopics": ["Joule's Law H = I^2Rt"]},
+    ]
+    return {
+        "board": board,
+        "class_name": class_name,
+        "subject": subject,
+        "academic_year": academic_year,
+        "provider": "fallback",
+        "chapters": sci_chapters if subject == "Science" else math_chapters,
+    }
+
+
+def generate_questions_with_gemini(
+    subject: str,
+    chapter: str,
+    topic: str,
+    count: int = 3,
+    difficulty: str = "Medium",
+    question_types: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    types_list = question_types or ["SHORT"]
+    prompt = (
+        f"Generate {count} CBSE Class 10 {subject} questions for Chapter '{chapter}', Topic '{topic}', "
+        f"Difficulty '{difficulty}', Question Types {types_list}. "
+        "STRICT RULES: MCQ must be 1 mark with 4 options ['(A) ...', '(B) ...', '(C) ...', '(D) ...']; "
+        "SHORT must be 2 marks; LONG must be 4 marks (never 5 marks). "
+        "Return ONLY a JSON array of objects with keys: "
+        "subject, chapter, topic, type ('MCQ'|'SHORT'|'LONG'), marks (1|2|4), difficulty, "
+        "prompt, options (list of 4 strings or null), answer_key, explanation, "
+        "marking_scheme (list of {'step': str, 'marks': float} summing exactly to marks in 0.5 or 1.0 steps)."
+    )
+
+    if is_gemini_configured():
+        try:
+            parsed = _generate_json(prompt)
+            if isinstance(parsed, list) and len(parsed) > 0:
+                cleaned = []
+                for idx, item in enumerate(parsed[:count]):
+                    norm_type, norm_marks = _normalize_marks_and_type(item.get("type") or types_list[idx % len(types_list)])
+                    opts = item.get("options") if norm_type == "MCQ" else None
+                    if norm_type == "MCQ" and (not isinstance(opts, list) or len(opts) != 4):
+                        opts = ["(A) Option A", "(B) Option B", "(C) Option C", "(D) Option D"]
+                    cleaned.append(
+                        {
+                            "id": f"AIQ-{int(time.time() * 1000) % 100000}-{idx + 1}",
+                            "subject": subject,
+                            "chapter": item.get("chapter") or chapter,
+                            "topic": item.get("topic") or topic,
+                            "type": norm_type,
+                            "marks": norm_marks,
+                            "difficulty": item.get("difficulty") or difficulty,
+                            "prompt": str(item.get("prompt") or ""),
+                            "options": opts,
+                            "answer_key": str(item.get("answer_key") or ""),
+                            "explanation": str(item.get("explanation") or ""),
+                            "marking_scheme": _ensure_marking_scheme_sum(item.get("marking_scheme"), norm_marks),
+                            "status": "PENDING",
+                            "provider": "gemini",
+                        }
+                    )
+                return cleaned
+        except Exception:
+            pass
+
+    # Deterministic CBSE Class 10 fallback
+    out = []
+    for idx in range(count):
+        req_t = types_list[idx % len(types_list)]
+        norm_type, norm_marks = _normalize_marks_and_type(req_t)
+        uid = f"AIQ-{int(time.time() * 1000) % 100000}-{idx + 1}"
+        if norm_type == "MCQ":
+            prompt_txt = (
+                f"Which statement is correct regarding {topic} in CBSE Class 10 {subject}?"
+                if subject == "Science"
+                else f"For {topic} ({chapter}), if x^2 - 5x + 6 = 0, what are the roots?"
+            )
+            opts = ["(A) 2 and 3", "(B) -2 and -3", "(C) 1 and 6", "(D) -1 and 6"] if subject == "Mathematics" else ["(A) Correct scientific principle", "(B) Inverse relation", "(C) Zero state", "(D) None of these"]
+            ans = opts[0]
+        elif norm_type == "LONG":
+            prompt_txt = (
+                f"Derive and apply the key principles of {topic} ({chapter}) with a complete labelled numerical/case example."
+            )
+            opts = None
+            ans = f"Step-by-step derivation and final solved result with SI units for {topic}."
+        else:
+            prompt_txt = (
+                f"Solve a standard CBSE 2-mark problem on {topic} ({chapter}) showing formula and substitution."
+            )
+            opts = None
+            ans = f"Formula applied and solved cleanly for {topic}."
+
+        out.append(
+            {
+                "id": uid,
+                "subject": subject,
+                "chapter": chapter,
+                "topic": topic,
+                "type": norm_type,
+                "marks": norm_marks,
+                "difficulty": difficulty,
+                "prompt": prompt_txt,
+                "options": opts,
+                "answer_key": ans,
+                "explanation": f"Aligned to CBSE Class 10 {subject} blueprint ({norm_marks}m).",
+                "marking_scheme": _ensure_marking_scheme_sum(None, norm_marks),
+                "status": "PENDING",
+                "provider": "fallback",
+            }
+        )
+    return out
+
+
+def generate_smart_paper_with_gemini(
+    subject: str,
+    total_marks: int = 20,
+    req_1m: int = 4,
+    req_2m: int = 4,
+    req_4m: int = 2,
+    core_weight_percent: int = 40,
+    focus_chapters: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    chapters = focus_chapters or (
+        ["Quadratic Equations", "Arithmetic Progressions", "Triangles", "Coordinate Geometry"]
+        if subject == "Mathematics"
+        else ["Chemical Reactions & Equations", "Acids, Bases and Salts", "Life Processes", "Electricity"]
+    )
+
+    prompt = (
+        f"Generate a CBSE Class 10 {subject} question paper worth {total_marks} marks "
+        f"with EXACTLY {req_1m} 1-mark MCQs (4 options each), {req_2m} 2-mark SHORT questions, "
+        f"and {req_4m} 4-mark LONG questions. Target ~{core_weight_percent}% marks from core chapters: {chapters}. "
+        'Return ONLY JSON: {"title": str, "subject": str, "total_marks": int, "questions": '
+        '[{"id": str, "type": "MCQ"|"SHORT"|"LONG", "section": str, "marks": 1|2|4, "chapter": str, '
+        '"topic": str, "difficulty": "Easy"|"Medium"|"Hard", "prompt": str, "options": [str]|null, '
+        '"answer_key": str, "explanation": str, "marking_scheme": [{"step": str, "marks": float}]}]}.'
+    )
+
+    if is_gemini_configured():
+        try:
+            parsed = _generate_json(prompt)
+            if isinstance(parsed, dict) and isinstance(parsed.get("questions"), list) and len(parsed["questions"]) > 0:
+                norm_qs = []
+                for idx, q in enumerate(parsed["questions"], start=1):
+                    nt, nm = _normalize_marks_and_type(q.get("type"))
+                    sec = "Section A (MCQ)" if nt == "MCQ" else ("Section C (Long Answer)" if nt == "LONG" else "Section B (Short Answer)")
+                    norm_qs.append(
+                        {
+                            "id": q.get("id") or f"SP-{nt}-{idx}",
+                            "type": nt,
+                            "section": sec,
+                            "marks": nm,
+                            "chapter": q.get("chapter") or chapters[idx % len(chapters)],
+                            "topic": q.get("topic") or chapters[idx % len(chapters)],
+                            "difficulty": q.get("difficulty") or "Medium",
+                            "prompt": str(q.get("prompt") or ""),
+                            "options": q.get("options") if nt == "MCQ" else None,
+                            "answerKey": str(q.get("answer_key") or ""),
+                            "explanation": str(q.get("explanation") or ""),
+                            "markingScheme": _ensure_marking_scheme_sum(q.get("marking_scheme"), nm),
+                        }
+                    )
+                return {
+                    "title": parsed.get("title") or f"CBSE Class 10 {subject} — Smart Assessment",
+                    "subject": subject,
+                    "total_marks": sum(q["marks"] for q in norm_qs),
+                    "provider": "gemini",
+                    "questions": norm_qs,
+                }
+        except Exception:
+            pass
+
+    # Deterministic blueprint-compliant fallback
+    questions = []
+    for i in range(req_1m):
+        ch = chapters[i % len(chapters)]
+        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Easy" if i % 2 == 0 else "Medium", ["MCQ"])[0]
+        questions.append(
+            {
+                "id": f"SP-MCQ-{i + 1}",
+                "type": "MCQ",
+                "section": "Section A (MCQ)",
+                "marks": 1,
+                "chapter": ch,
+                "topic": ch,
+                "difficulty": q_item["difficulty"],
+                "prompt": q_item["prompt"],
+                "options": q_item["options"],
+                "answerKey": q_item["answer_key"],
+                "explanation": q_item["explanation"],
+                "markingScheme": q_item["marking_scheme"],
+            }
+        )
+    for i in range(req_2m):
+        ch = chapters[(i + 1) % len(chapters)]
+        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Medium", ["SHORT"])[0]
+        questions.append(
+            {
+                "id": f"SP-SA-{i + 1}",
+                "type": "SHORT",
+                "section": "Section B (Short Answer)",
+                "marks": 2,
+                "chapter": ch,
+                "topic": ch,
+                "difficulty": "Medium",
+                "prompt": q_item["prompt"],
+                "options": None,
+                "answerKey": q_item["answer_key"],
+                "explanation": q_item["explanation"],
+                "markingScheme": q_item["marking_scheme"],
+            }
+        )
+    for i in range(req_4m):
+        ch = chapters[(i + 2) % len(chapters)]
+        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Hard", ["LONG"])[0]
+        questions.append(
+            {
+                "id": f"SP-LA-{i + 1}",
+                "type": "LONG",
+                "section": "Section C (Long Answer)",
+                "marks": 4,
+                "chapter": ch,
+                "topic": ch,
+                "difficulty": "Hard",
+                "prompt": q_item["prompt"],
+                "options": None,
+                "answerKey": q_item["answer_key"],
+                "explanation": q_item["explanation"],
+                "markingScheme": q_item["marking_scheme"],
+            }
+        )
+
+    return {
+        "title": f"CBSE Class 10 {subject} — Smart Assessment",
+        "subject": subject,
+        "total_marks": sum(q["marks"] for q in questions),
+        "provider": "fallback",
+        "questions": questions,
+    }
+
+
+def evaluate_submission_with_gemini(question: Dict[str, Any], student_answer: str) -> Dict[str, Any]:
+    """
+    Evaluates a student answer against answer_key & marking_scheme using Gemini when configured,
+    enforcing 0.5-mark CBSE step increments and Human-in-the-Loop draft suggestions only.
+    Falls back to deterministic rubric evaluation when offline or unconfigured.
+    """
+    max_marks = round_half(float(question.get("marks") or 1.0))
+
+    if is_gemini_configured():
+        try:
+            prompt = (
+                "You are a strict CBSE Class 10 examiner. Evaluate the student's answer step-by-step "
+                "against the answer_key and marking_scheme. Award partial credit strictly in 0.5-mark increments "
+                f"(0.0, 0.5, 1.0, ..., {max_marks}). Never finalize marks; return draft evaluation JSON ONLY with keys: "
+                '{"ai_suggested_marks": float, "ai_confidence": int (0-100), '
+                '"ai_step_breakdown": [{"step_label": str, "max_step_marks": float, "awarded_step_marks": float, "earned": bool, "note": str}], '
+                '"ai_feedback": str}. '
+                f"Input: {json.dumps({'prompt': question.get('prompt'), 'type': question.get('type'), 'max_marks': max_marks, 'answer_key': question.get('answer_key'), 'marking_scheme': question.get('marking_scheme'), 'student_answer': student_answer})}"
+            )
+            parsed = _generate_json(prompt)
+            if isinstance(parsed, dict) and "ai_suggested_marks" in parsed:
+                suggested = max(0.0, min(max_marks, round_half(float(parsed["ai_suggested_marks"]))))
+                conf = max(0, min(100, int(parsed.get("ai_confidence", 80))))
+                breakdown = parsed.get("ai_step_breakdown") or []
+                for step in breakdown:
+                    step["max_step_marks"] = round_half(float(step.get("max_step_marks", 0.5)))
+                    step["awarded_step_marks"] = max(
+                        0.0,
+                        min(step["max_step_marks"], round_half(float(step.get("awarded_step_marks", 0.0)))),
+                    )
+                    step["earned"] = bool(step.get("earned", step["awarded_step_marks"] >= step["max_step_marks"]))
+                return {
+                    "ai_suggested_marks": suggested,
+                    "ai_confidence": conf,
+                    "ai_confidence_label": confidence_label(conf),
+                    "ai_step_breakdown": breakdown,
+                    "ai_feedback": str(parsed.get("ai_feedback") or ""),
+                }
+        except Exception:
+            pass
+
+    return evaluate_question_rubric(question, student_answer)
+
+
+def generate_teacher_insights_with_gemini(
+    subject: str,
+    batch_analytics_summary: Dict[str, Any],
+) -> Dict[str, Any]:
+    prompt = (
+        f"Analyze these CBSE Class 10 {subject} smoothed topic mastery scores ((earned+2)/(possible+4)) "
+        f"across Batch A and Batch B: {json.dumps(batch_analytics_summary)}. "
+        'Return ONLY JSON with keys: {"headline_insight": str, "remediation_plans": [str], '
+        '"common_misconceptions": [str], "next_class_drills": [str]}.'
+    )
+
+    if is_gemini_configured():
+        try:
+            parsed = _generate_json(prompt)
+            if isinstance(parsed, dict) and parsed.get("headline_insight"):
+                parsed["provider"] = "gemini"
+                return parsed
+        except Exception:
+            pass
+
+    return {
+        "provider": "fallback",
+        "headline_insight": "18 students across Batch A & B are struggling with Factorisation (40% smoothed mastery). Schedule a 20-minute splitting-the-middle-term drill.",
+        "remediation_plans": [
+            "Re-teach sign rules when solving factored linear terms (x - a)(x - b) = 0.",
+            "Conduct a 5-question guided numerical clinic on Electricity Ohm's Law units.",
+        ],
+        "common_misconceptions": [
+            "Sign inversion on final roots (writing x = -3 instead of x = 3).",
+            "Omitting physical state symbols (s), (g), (aq) and SI units (ohm, J).",
+        ],
+        "next_class_drills": [
+            "10-minute warm-up: 4 quadratic factorisation equations with negative middle terms.",
+            "Peer-check rubric drill on 2-mark Chemical Reactions balancing.",
+        ],
+    }
