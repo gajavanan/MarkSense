@@ -9,7 +9,7 @@ PLACEHOLDER_KEY = "your_gemini_api_key_here"
 
 
 def get_gemini_model() -> str:
-    return (os.getenv("GEMINI_MODEL") or "gemini-2.5-flash").strip()
+    return (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
 
 
 def get_gemini_api_key() -> str:
@@ -99,6 +99,18 @@ def _ensure_marking_scheme_sum(scheme: Any, marks: float) -> List[Dict[str, Any]
     return steps
 
 
+def _extract_pdf_text(file_bytes: bytes) -> str:
+    try:
+        import io
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(file_bytes))
+        pages = [(page.extract_text() or "").strip() for page in reader.pages[:25]]
+        return "\n\n".join(p for p in pages if p)[:15000]
+    except Exception:
+        return ""
+
+
 def extract_syllabus_with_gemini(
     file_bytes: Optional[bytes],
     filename: str,
@@ -107,11 +119,12 @@ def extract_syllabus_with_gemini(
     class_name: str,
     subject: str,
     academic_year: str,
+    language: str = "English",
 ) -> Dict[str, Any]:
     prompt = (
         f"Extract the structured {board} {class_name} {subject} syllabus for academic year {academic_year} "
-        f"from the uploaded document ({filename}). Return ONLY valid JSON with keys: "
-        '{"board": str, "class_name": str, "subject": str, "academic_year": str, '
+        f"in {language} from the uploaded document ({filename}). Return ONLY valid JSON with keys: "
+        '{"board": str, "class_name": str, "subject": str, "academic_year": str, "language": str, '
         '"chapters": [{"id": str, "name": str, "weightage_percent": int, "is_core": bool, '
         '"topics": [str], "subtopics": [str]}]}.'
     )
@@ -122,17 +135,25 @@ def extract_syllabus_with_gemini(
 
             parts: List[Any] = [prompt]
             if file_bytes:
-                if mime_type in {"application/pdf", "image/png", "image/jpeg", "image/jpg"}:
-                    parts.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+                if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
+                    pdf_text = _extract_pdf_text(file_bytes)
+                    if pdf_text:
+                        parts.append(f"Extracted PDF Text:\n{pdf_text}")
+                    else:
+                        parts.append(types.Part.from_bytes(data=file_bytes, mime_type="application/pdf"))
+                elif mime_type in {"image/png", "image/jpeg", "image/jpg"}:
+                    img_mime = "image/jpeg" if mime_type == "image/jpg" else mime_type
+                    parts.append(types.Part.from_bytes(data=file_bytes, mime_type=img_mime))
                 else:
                     text_excerpt = file_bytes.decode("utf-8", errors="ignore")[:12000]
                     parts.append(f"Document Text:\n{text_excerpt}")
             parsed = _generate_json(parts)
             if isinstance(parsed, dict) and parsed.get("chapters"):
                 parsed["provider"] = "gemini"
+                parsed.setdefault("language", language)
                 return parsed
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Gemini Syllabus Fallback] {type(exc).__name__}: {exc}")
 
     # Fallback CBSE Class 10 deterministic syllabus
     math_chapters = [

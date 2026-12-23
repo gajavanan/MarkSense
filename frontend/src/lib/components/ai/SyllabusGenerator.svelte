@@ -31,7 +31,6 @@
   let isAnalyzing = $state(false);
   let analyzed = $state(true);
   let fileError = $state('');
-  let apiNotice = $state('');
 
   let expandedChapters = $state({ CH_M1: true, CH_M4: true, CH_S1: true });
   let editingChapterId = $state(null);
@@ -80,16 +79,21 @@
   }
 
   async function analyzeSyllabus() {
-    isAnalyzing = true;
     fileError = '';
-    apiNotice = '';
+    if (!rawFile) {
+      fileError = 'Please upload a syllabus file (PDF, DOCX, JPG, or PNG) before analyzing.';
+      return;
+    }
+
+    isAnalyzing = true;
     try {
       const formData = new FormData();
-      if (rawFile) formData.append('file', rawFile);
+      formData.append('file', rawFile);
       formData.append('board', board);
       formData.append('class_name', className);
       formData.append('subject', subject);
       formData.append('academic_year', academicYear);
+      formData.append('language', language);
 
       const res = await extractSyllabusAi(formData);
       const chapters = Array.isArray(res?.chapters) && res.chapters.length > 0
@@ -106,24 +110,24 @@
         chapters
       });
       expandedChapters = { [chapters[0]?.id]: true };
-      apiNotice = res?.provider === 'gemini'
-        ? 'Syllabus extracted via Google Gemini.'
-        : 'Extracted syllabus via backend CBSE fallback.';
       analyzed = true;
-    } catch {
-      const chapters = structuredClone(MOCK_SYLLABUS_DATA[subject] || MOCK_SYLLABUS_DATA.Mathematics);
-      syllabusStore.set({
-        board,
-        className,
-        subject,
-        academicYear,
-        language,
-        approved: false,
-        chapters
-      });
-      expandedChapters = { [chapters[0]?.id]: true };
-      apiNotice = 'Backend offline — extracted syllabus using local CBSE fallback.';
-      analyzed = true;
+    } catch (err) {
+      if (err?.isNetworkError) {
+        const chapters = structuredClone(MOCK_SYLLABUS_DATA[subject] || MOCK_SYLLABUS_DATA.Mathematics);
+        syllabusStore.set({
+          board,
+          className,
+          subject,
+          academicYear,
+          language,
+          approved: false,
+          chapters
+        });
+        expandedChapters = { [chapters[0]?.id]: true };
+        analyzed = true;
+      } else {
+        fileError = err?.detail || err?.message || 'Failed to analyze syllabus.';
+      }
     } finally {
       isAnalyzing = false;
     }
@@ -188,7 +192,7 @@
           AI Syllabus Upload &amp; Extractor
         </h2>
         <p class="text-sm text-slate-500">
-          Upload a CBSE Class 10 syllabus document to extract chapters and topics (Frontend Demo).
+          Upload a CBSE Class 10 syllabus document to extract chapters and topics.
         </p>
       </div>
       {#if $syllabusStore.approved}
@@ -302,9 +306,6 @@
             <Sparkles class="w-4 h-4" />
             {isAnalyzing ? 'Analyzing Syllabus...' : 'Analyze Syllabus'}
           </button>
-          {#if apiNotice}
-            <p class="text-xs text-purple-700 font-medium mt-2">{apiNotice}</p>
-          {/if}
         </div>
       </div>
     </div>
@@ -339,9 +340,6 @@
             Continue to Question Generation
             <ArrowRight class="w-4 h-4" />
           </button>
-          {#if apiNotice}
-            <p class="text-xs text-purple-700 font-medium mt-2">{apiNotice}</p>
-          {/if}
         </div>
       </div>
 

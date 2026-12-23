@@ -1,7 +1,7 @@
 <script>
   import { MOCK_SYLLABUS_DATA, AI_QUESTION_TEMPLATES } from '$lib/data/aiMockData';
   import { activePapersStore } from '$lib/stores/centerData';
-  import { generateSmartPaperAi } from '$lib/api/client';
+  import { generateSmartPaperAi, formatApiError } from '$lib/api/client';
   import { downloadQuestionPaperPdf, downloadAnswerKeyPdf } from '$lib/utils/pdfExport';
   import {
     Sparkles,
@@ -14,6 +14,26 @@
     FileKey2
   } from 'lucide-svelte';
 
+  let {
+    syncedSubject = 'Mathematics',
+    syncedMarks = 20,
+    syncedMcq = null,
+    syncedShort = null,
+    syncedLong = null,
+    syncedDuration = null,
+    syncedBatch = 'Batch A'
+  } = $props();
+
+  function computeDistribution(total) {
+    const t = Math.max(4, Math.round(Number(total) || 20));
+    const long = Math.floor((t * 0.4) / 4);
+    const remAfterLong = t - long * 4;
+    let short = Math.floor((t * 0.4) / 2);
+    if (short * 2 > remAfterLong) short = Math.floor(remAfterLong / 2);
+    const mcq = remAfterLong - short * 2;
+    return { mcq, short, long };
+  }
+
   let subject = $state('Mathematics');
   let selectedChapters = $state(['4. Quadratic Equations', '5. Arithmetic Progressions', '6. Triangles']);
   let targetMarks = $state(20);
@@ -24,6 +44,40 @@
   let mcqCount = $state(4);
   let shortCount = $state(4);
   let longCount = $state(2);
+
+  // Sync from Blueprint & Paper Check whenever parent props change
+  $effect(() => {
+    const nextSubject = syncedSubject || 'Mathematics';
+    const nextMarks = Math.max(4, Math.round(Number(syncedMarks) || 20));
+    const dist = computeDistribution(nextMarks);
+    const useMcq = syncedMcq !== null && syncedMcq !== undefined ? Number(syncedMcq) : dist.mcq;
+    const useShort = syncedShort !== null && syncedShort !== undefined ? Number(syncedShort) : dist.short;
+    const useLong = syncedLong !== null && syncedLong !== undefined ? Number(syncedLong) : dist.long;
+    const validPropDist = useMcq * 1 + useShort * 2 + useLong * 4 === nextMarks;
+
+    if (subject !== nextSubject) {
+      subject = nextSubject;
+      selectedChapters = (MOCK_SYLLABUS_DATA[nextSubject] || []).slice(0, 3).map((c) => c.name);
+    }
+    targetMarks = nextMarks;
+    mcqCount = validPropDist ? useMcq : dist.mcq;
+    shortCount = validPropDist ? useShort : dist.short;
+    longCount = validPropDist ? useLong : dist.long;
+    durationMinutes =
+      syncedDuration !== null && syncedDuration !== undefined && Number(syncedDuration) > 0
+        ? Number(syncedDuration)
+        : Math.round(nextMarks * 1.5);
+    batch = syncedBatch === 'Batch B' ? 'Batch B' : 'Batch A';
+  });
+
+  function onTargetMarksChange() {
+    const t = Math.max(4, Math.round(Number(targetMarks) || 20));
+    const { mcq, short, long } = computeDistribution(t);
+    mcqCount = mcq;
+    shortCount = short;
+    longCount = long;
+    durationMinutes = Math.round(t * 1.5);
+  }
 
   // Difficulty distribution (%)
   let easyPct = $state(30);
@@ -67,6 +121,9 @@
         req_1m: Number(mcqCount),
         req_2m: Number(shortCount),
         req_4m: Number(longCount),
+        mcq_count: Number(mcqCount),
+        short_count: Number(shortCount),
+        long_count: Number(longCount),
         core_weight_percent: 40,
         focus_chapters: selectedChapters
       });
@@ -88,8 +145,14 @@
         isGeneratingPaper = false;
         return;
       }
-    } catch {
-      // Offline fallback below
+    } catch (err) {
+      const info = formatApiError(err);
+      if (!info.isNetworkError) {
+        statusMessage = `Error (${info.status || 'API'}): ${info.message}`;
+        isGeneratingPaper = false;
+        return;
+      }
+      // Genuine network offline fallback below
     }
 
     const pool = AI_QUESTION_TEMPLATES[subject] || AI_QUESTION_TEMPLATES.Mathematics;
@@ -212,7 +275,7 @@
       </div>
       <div>
         <label class="block text-xs font-semibold text-slate-600 mb-1" for="sp-marks">Total Marks</label>
-        <input id="sp-marks" type="number" min="10" max="80" bind:value={targetMarks} class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        <input id="sp-marks" type="number" min="4" max="100" bind:value={targetMarks} oninput={onTargetMarksChange} class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
       </div>
       <div>
         <label class="block text-xs font-semibold text-slate-600 mb-1" for="sp-dur">Duration (minutes)</label>

@@ -9,7 +9,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", overrid
 
 from app.config import settings
 from app.database import Base, engine, SessionLocal
-from app.seed import seed_database
+from app.seed import seed_database, ensure_subject_papers
 from app.routers import auth, admin, teacher, student, ai
 
 
@@ -50,6 +50,7 @@ async def lifespan(app: FastAPI):
     db = SessionLocal()
     try:
         seed_database(db)
+        ensure_subject_papers(db)
     finally:
         db.close()
     yield
@@ -57,10 +58,19 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="MarkSense API", version="1.0.0", lifespan=lifespan)
 
-origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
+origins = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "*",
+]
+for o in settings.CORS_ORIGINS.split(","):
+    clean_o = o.strip()
+    if clean_o and clean_o not in origins:
+        origins.append(clean_o)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins or ["http://localhost:5173"],
+    allow_origins=origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -71,6 +81,11 @@ app.include_router(admin.router, prefix="/api/v1")
 app.include_router(teacher.router, prefix="/api/v1")
 app.include_router(student.router, prefix="/api/v1")
 app.include_router(ai.router, prefix="/api/v1")
+
+
+@app.get("/")
+def root():
+    return {"status": "ok", "service": "MarkSense API", "docs": "/docs"}
 
 
 @app.get("/api/v1/health")

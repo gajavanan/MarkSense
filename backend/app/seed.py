@@ -358,3 +358,55 @@ def seed_database(db: Session):
         )
     )
     db.commit()
+
+
+def ensure_subject_papers(db: Session):
+    """Idempotently ensure separate Mathematics and Science subject papers exist for Batch A & B."""
+    for batch_name, suffix in [("Batch A", ""), ("Batch B", "_B")]:
+        math_id = f"PV_2026_MATH_01{suffix}"
+        if not db.query(PaperVersion).filter(PaperVersion.id == math_id).first():
+            m_mcqs = db.query(Question).filter(Question.subject == "Mathematics", Question.status == "APPROVED", Question.type == "MCQ").limit(4).all()
+            m_shorts = db.query(Question).filter(Question.subject == "Mathematics", Question.status == "APPROVED", Question.type == "SHORT").limit(4).all()
+            m_longs = db.query(Question).filter(Question.subject == "Mathematics", Question.status == "APPROVED", Question.type == "LONG").limit(2).all()
+            m_qs = m_mcqs + m_shorts + m_longs
+            if m_qs:
+                db.add(
+                    PaperVersion(
+                        id=math_id,
+                        title="CBSE Class 10 Mathematics — Subject Assessment",
+                        subject="Mathematics",
+                        batch=batch_name,
+                        duration_minutes=30,
+                        total_marks=sum(q.marks for q in m_qs),
+                        is_active=True,
+                        is_completed_batch_test=False,
+                        published_by="tch_01",
+                    )
+                )
+                for idx, q in enumerate(m_qs, start=1):
+                    db.add(PaperQuestion(paper_id=math_id, question_id=q.id, order_index=idx))
+
+        sci_id = f"PV_2026_SCI_01{suffix}"
+        if not db.query(PaperVersion).filter(PaperVersion.id == sci_id).first():
+            s_mcqs = db.query(Question).filter(Question.subject == "Science", Question.status == "APPROVED", Question.type == "MCQ").limit(4).all()
+            s_shorts = db.query(Question).filter(Question.subject == "Science", Question.status == "APPROVED", Question.type == "SHORT").limit(4).all()
+            s_longs = db.query(Question).filter(Question.subject == "Science", Question.status == "APPROVED", Question.type == "LONG").limit(2).all()
+            s_qs = s_mcqs + s_shorts + s_longs
+            if s_qs:
+                db.add(
+                    PaperVersion(
+                        id=sci_id,
+                        title="CBSE Class 10 Science — Subject Assessment",
+                        subject="Science",
+                        batch=batch_name,
+                        duration_minutes=30,
+                        total_marks=sum(q.marks for q in s_qs),
+                        is_active=True,
+                        is_completed_batch_test=False,
+                        published_by="tch_02",
+                    )
+                )
+                for idx, q in enumerate(s_qs, start=1):
+                    db.add(PaperQuestion(paper_id=sci_id, question_id=q.id, order_index=idx))
+
+    db.commit()

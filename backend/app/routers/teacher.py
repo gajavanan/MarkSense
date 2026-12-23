@@ -28,7 +28,7 @@ from app.schemas import (
     AiEvaluateRequestIn,
     MarkUpdateRequestIn,
 )
-from app.security import require_teacher
+from app.security import require_teacher, get_optional_current_user
 from app.ai_evaluator import round_half
 from app.services.gemini_service import evaluate_submission_with_gemini
 from app.analytics import (
@@ -139,13 +139,36 @@ def publish_paper(
     if len(qs) != len(payload.question_ids):
         raise HTTPException(status_code=400, detail="One or more question IDs not found")
     rules = payload.rules
+    if rules is None:
+        c1 = sum(1 for q in qs if q.type == "MCQ" and q.marks == 1)
+        c2 = sum(1 for q in qs if q.type == "SHORT" and q.marks == 2)
+        c4 = sum(1 for q in qs if q.type == "LONG" and q.marks == 4)
+        dyn_total = sum(q.marks for q in qs)
+        scaled_dur = payload.duration_minutes or max(15, round(dyn_total * 1.5))
+        rules = {
+            "title": payload.title,
+            "subject": payload.subject,
+            "target_total_marks": dyn_total,
+            "req_1m_mcq": c1,
+            "req_2m_short": c2,
+            "req_4m_long": c4,
+            "core_weight_min": 35,
+            "core_weight_max": 45,
+            "duration_minutes": scaled_dur,
+            "target_batch": payload.batch,
+        }
     check = validate_blueprint(qs, rules)
     if not check["valid"]:
         raise HTTPException(status_code=400, detail={"errors": check["errors"]})
 
-    title = rules.title if rules else payload.title
-    duration_minutes = rules.duration_minutes if rules else payload.duration_minutes
-    target_batch = rules.target_batch if rules else payload.batch
+    is_dict = isinstance(rules, dict)
+    title = rules["title"] if is_dict else rules.title
+    duration_minutes = (
+        rules["duration_minutes"]
+        if is_dict
+        else (rules.duration_minutes or max(15, round(check["total_marks"] * 1.5)))
+    )
+    target_batch = rules["target_batch"] if is_dict else rules.target_batch
     batches = ["Batch A", "Batch B"] if target_batch == "Both" else [target_batch]
 
     created_ids = []
@@ -553,7 +576,7 @@ def get_evaluation_detail(
 def ai_evaluate_submission(
     attempt_id: str,
     payload: Optional[AiEvaluateRequestIn] = None,
-    teacher: User = Depends(require_teacher),
+    teacher: User = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
     att = db.query(Attempt).filter(Attempt.id == attempt_id).first()

@@ -1,7 +1,7 @@
 <script>
   import { currentUser, logout, returnToAdmin } from '$lib/stores/auth';
   import { activeTheme, THEME_PRESETS, setTheme } from '$lib/stores/theme';
-  import { GraduationCap, LogOut, ArrowLeft, Palette } from 'lucide-svelte';
+  import { GraduationCap, LogOut, ArrowLeft } from 'lucide-svelte';
 
   let activePreset = $derived(
     THEME_PRESETS.find((p) => p.id === $activeTheme) || THEME_PRESETS[0]
@@ -35,8 +35,6 @@
         class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-800/90 border border-slate-700/80"
         title="Theme: {activePreset.label}"
       >
-        <Palette class="w-3.5 h-3.5 text-indigo-300 mr-0.5" />
-        <span class="text-[11px] text-slate-300 hidden md:inline mr-1">{activePreset.shortLabel}</span>
         {#each THEME_PRESETS as preset (preset.id)}
           {@const selected = $activeTheme === preset.id}
           <button

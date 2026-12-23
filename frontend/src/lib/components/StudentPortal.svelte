@@ -7,11 +7,13 @@
     questionsStore,
     topicNotesStore,
     completedTestsStore,
-    activePapersStore
+    activePapersStore,
+    publishedPapersStore
   } from '$lib/stores/centerData';
   import {
     computeTopicEstimate,
-    generatePracticeRecommendations
+    generatePracticeRecommendations,
+    getStudentAssessments
   } from '$lib/api/client';
   import TopicChart from './TopicChart.svelte';
   import StudentLearningInsights from '$lib/components/ai/StudentLearningInsights.svelte';
@@ -87,8 +89,113 @@
     $completedTestsStore.filter((t) => t.batch === (selectedStudent?.batch || selectedBatch))
   );
 
+  let assessmentSubjectTab = $state('All'); // 'All' | 'Mathematics' | 'Science'
+  let activePaperId = $state('PV_2026_MATH_01');
+  let apiAssessments = $state([]);
+
+  function buildDefaultSubjectPaper(subject, id, title) {
+    const approved = $questionsStore.filter((q) => q.status === 'APPROVED' && q.subject === subject);
+    const mcqs = approved.filter((q) => q.type === 'MCQ' && q.marks === 1).slice(0, 4);
+    const shorts = approved.filter((q) => q.type === 'SHORT' && q.marks === 2).slice(0, 4);
+    const longs = approved.filter((q) => q.type === 'LONG' && q.marks === 4).slice(0, 2);
+    const picked = [...mcqs, ...shorts, ...longs];
+    const totalMarks = picked.reduce((sum, q) => sum + (Number(q.marks) || 0), 0) || 20;
+    const durationMinutes = Math.max(15, Math.round(totalMarks * 1.5));
+    return {
+      id,
+      title,
+      subject,
+      batch: selectedStudent?.batch || selectedBatch,
+      totalMarks,
+      durationMinutes,
+      durationSeconds: durationMinutes * 60,
+      questions: picked.map((q, idx) => ({
+        id: q.id,
+        number: idx + 1,
+        subject: q.subject,
+        type: q.type,
+        marks: q.marks,
+        topic: q.topic,
+        prompt: q.prompt,
+        options: q.options || []
+      }))
+    };
+  }
+
+  let availableAssessments = $derived.by(() => {
+    const stuBatch = selectedStudent?.batch || selectedBatch;
+    const byId = new Map();
+
+    // 1. Newly published teacher papers from localStorage store
+    for (const p of $publishedPapersStore) {
+      if (p.batch === stuBatch || p.batch === 'Both' || p.batch === 'Both Batches') {
+        const durMin = Number(p.durationMinutes) || Math.max(15, Math.round((Number(p.totalMarks) || 20) * 1.5));
+        byId.set(p.id, {
+          ...p,
+          durationMinutes: durMin,
+          durationSeconds: Number(p.durationSeconds) || durMin * 60
+        });
+      }
+    }
+
+    // 2. Papers returned from FastAPI /api/v1/student/assessments
+    for (const p of apiAssessments) {
+      const durMin = Number(p.duration_minutes) || Math.max(15, Math.round((Number(p.total_marks) || 20) * 1.5));
+      if (!byId.has(p.id)) {
+        byId.set(p.id, {
+          id: p.id,
+          title: p.title,
+          subject: p.subject,
+          batch: p.batch,
+          totalMarks: p.total_marks,
+          durationMinutes: durMin,
+          durationSeconds: durMin * 60,
+          questions: (p.questions || []).map((q, idx) => ({
+            ...q,
+            number: idx + 1,
+            options: q.options || []
+          }))
+        });
+      }
+    }
+
+    // 3. Always expose separate CBSE Class 10 Mathematics & Science subject assessments
+    if (!Array.from(byId.values()).some((p) => p.id.startsWith('PV_2026_MATH_01'))) {
+      byId.set(
+        'PV_2026_MATH_01',
+        buildDefaultSubjectPaper(
+          'Mathematics',
+          'PV_2026_MATH_01',
+          'CBSE Class 10 Mathematics — Subject Assessment'
+        )
+      );
+    }
+    if (!Array.from(byId.values()).some((p) => p.id.startsWith('PV_2026_SCI_01'))) {
+      byId.set(
+        'PV_2026_SCI_01',
+        buildDefaultSubjectPaper(
+          'Science',
+          'PV_2026_SCI_01',
+          'CBSE Class 10 Science — Subject Assessment'
+        )
+      );
+    }
+
+    return Array.from(byId.values());
+  });
+
+  let filteredAssessments = $derived(
+    availableAssessments.filter((p) => {
+      if (assessmentSubjectTab === 'All') return true;
+      return p.subject === assessmentSubjectTab || p.subject === 'Mathematics & Science';
+    })
+  );
+
   let assignedPaper = $derived(
-    $activePapersStore[selectedStudent?.batch || selectedBatch] || $activePapersStore['Batch A']
+    availableAssessments.find((p) => p.id === activePaperId) ||
+      availableAssessments[0] ||
+      $activePapersStore[selectedStudent?.batch || selectedBatch] ||
+      $activePapersStore['Batch A']
   );
 
   function findNoteForTopic(topic) {
@@ -154,6 +261,9 @@
     if (typeof window === 'undefined') return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+      if (nextState?.paperId) {
+        localStorage.setItem(`${STORAGE_KEY}_${nextState.paperId}`, JSON.stringify(nextState));
+      }
     } catch {
       // ignore storage errors
     }
@@ -171,18 +281,46 @@
     }
   }
 
-  function startOrResumeTest() {
-    if (!attemptState.expiresAt) {
-      const next = {
-        paperId: assignedPaper.id,
-        expiresAt: Date.now() + assignedPaper.durationSeconds * 1000,
-        answers: {},
-        flagged: {},
-        answerVersion: 0,
-        submitted: false
-      };
+  function startOrResumeTest(paper = assignedPaper) {
+    if (!paper) return;
+    const targetDurationSec =
+      Number(paper.durationSeconds) ||
+      (Number(paper.durationMinutes) ? Number(paper.durationMinutes) * 60 : 1800);
+
+    const switchedPaper = activePaperId !== paper.id || attemptState.paperId !== paper.id;
+    activePaperId = paper.id;
+
+    if (switchedPaper || !attemptState.expiresAt) {
+      let existingForPaper = null;
+      if (typeof window !== 'undefined') {
+        try {
+          const saved = localStorage.getItem(`${STORAGE_KEY}_${paper.id}`);
+          if (saved) existingForPaper = JSON.parse(saved);
+        } catch {
+          // ignore
+        }
+      }
+      const next =
+        existingForPaper && existingForPaper.expiresAt
+          ? existingForPaper
+          : {
+              paperId: paper.id,
+              expiresAt: Date.now() + targetDurationSec * 1000,
+              answers: {},
+              flagged: {},
+              answerVersion: 0,
+              submitted: false
+            };
       attemptState = next;
+      currentIndex = 0;
       saveToStorage(next);
+      if (typeof window !== 'undefined') {
+        try {
+          localStorage.setItem(`${STORAGE_KEY}_${paper.id}`, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
     }
     syncRemaining();
     view = 'exam';
@@ -238,8 +376,14 @@
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
 
-  onMount(() => {
+  onMount(async () => {
     loadFromStorage();
+    try {
+      const remotePapers = await getStudentAssessments();
+      if (Array.isArray(remotePapers)) apiAssessments = remotePapers;
+    } catch {
+      // Offline / unauthenticated fallback keeps seeded local subject papers
+    }
     timerInterval = setInterval(() => {
       if (attemptState.expiresAt && !attemptState.submitted) {
         syncRemaining();
@@ -306,30 +450,87 @@
       </div>
     </div>
 
-    <!-- Assigned Paper Hero Banner -->
-    <div class="bg-gradient-to-r from-indigo-600 to-slate-900 rounded-2xl p-6 text-white shadow-md flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-      <div class="space-y-1">
-        <div class="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-indigo-200">
-          <BookOpenCheck class="w-4 h-4" />
-          Assigned Board-Pattern Assessment ({selectedStudent?.batch})
+    <!-- Assigned Assessments with Separate Subject Selector -->
+    <div class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2">
+          <BookOpenCheck class="w-5 h-5 text-indigo-600" />
+          <h3 class="text-base font-semibold text-slate-900">
+            Assigned Assessments ({selectedStudent?.batch})
+          </h3>
         </div>
-        <h2 class="text-xl font-bold">{assignedPaper.title}</h2>
-        <p class="text-sm text-indigo-100">
-          {assignedPaper.questions.length} Questions &bull; {assignedPaper.totalMarks} Marks &bull; 30 Minutes &bull; Paper ID: {assignedPaper.id}
-        </p>
+        <div class="inline-flex rounded-lg border border-slate-200 bg-white p-1 shadow-xs">
+          {#each [
+            { val: 'All', label: 'All Tests' },
+            { val: 'Mathematics', label: 'Mathematics' },
+            { val: 'Science', label: 'Science' }
+          ] as tab}
+            <button
+              type="button"
+              onclick={() => (assessmentSubjectTab = tab.val)}
+              class="px-3.5 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer {assessmentSubjectTab === tab.val
+                ? tab.val === 'Science'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-slate-100'}"
+            >
+              {tab.label}
+            </button>
+          {/each}
+        </div>
       </div>
-      <button
-        type="button"
-        onclick={startOrResumeTest}
-        class="inline-flex items-center justify-center gap-2 bg-white text-indigo-700 hover:bg-indigo-50 font-semibold text-sm px-5 py-3 rounded-xl shadow-sm transition-colors cursor-pointer shrink-0"
-      >
-        <Play class="w-4 h-4" />
-        {attemptState.expiresAt && !attemptState.submitted
-          ? 'Resume Active Attempt'
-          : attemptState.submitted
-            ? 'View Submitted Attempt'
-            : 'Start Timed Test'}
-      </button>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {#each filteredAssessments as paper (paper.id)}
+          {@const isSci = paper.subject === 'Science'}
+          {@const isCurrent = attemptState.paperId === paper.id}
+          {@const durMins = paper.durationMinutes || Math.round((paper.durationSeconds || 1800) / 60)}
+          <div class="bg-white rounded-xl border shadow-sm p-5 flex flex-col justify-between gap-4 {isSci ? 'border-emerald-200/90' : 'border-indigo-200/90'}">
+            <div class="space-y-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full {isSci
+                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                  : 'bg-indigo-100 text-indigo-800 border border-indigo-200'}">
+                  {paper.subject}
+                </span>
+                <span class="text-[11px] font-mono text-slate-500">{paper.id}</span>
+              </div>
+              <h4 class="text-base font-bold text-slate-900">{paper.title}</h4>
+              <p class="text-xs text-slate-600 font-medium">
+                {paper.questions?.length || 0} Questions &bull; {paper.totalMarks} Marks &bull; {durMins} Minutes
+              </p>
+            </div>
+
+            <div class="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
+              <span class="text-xs font-semibold {isCurrent && attemptState.submitted
+                ? 'text-emerald-700'
+                : isCurrent && attemptState.expiresAt
+                  ? 'text-amber-700'
+                  : 'text-slate-500'}">
+                {isCurrent && attemptState.submitted
+                  ? 'Submitted'
+                  : isCurrent && attemptState.expiresAt
+                    ? 'In Progress'
+                    : 'Not Started'}
+              </span>
+              <button
+                type="button"
+                onclick={() => startOrResumeTest(paper)}
+                class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white shadow-xs transition-colors cursor-pointer {isSci
+                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                  : 'bg-indigo-600 hover:bg-indigo-700'}"
+              >
+                <Play class="w-3.5 h-3.5" />
+                {isCurrent && attemptState.expiresAt && !attemptState.submitted
+                  ? 'Resume Attempt'
+                  : isCurrent && attemptState.submitted
+                    ? 'View Attempt'
+                    : 'Start Test'}
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
     </div>
 
     <!-- Subject Filter + Mastery Chart + Topic Evidence Summary -->

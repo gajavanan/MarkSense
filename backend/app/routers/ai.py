@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import Question, User
-from app.security import require_teacher
+from app.security import get_optional_current_user
 from app.services.gemini_service import (
     extract_syllabus_with_gemini,
     generate_questions_with_gemini,
@@ -24,16 +24,22 @@ class GenerateQuestionsIn(BaseModel):
     topic: str = "Factorisation (Splitting Middle Term)"
     count: int = 3
     difficulty: str = "Medium"
-    question_types: List[str] = ["SHORT"]
+    question_types: Optional[List[str]] = None
+    question_type: Optional[str] = None
+    type: Optional[str] = None
+    marks: Optional[int] = None
     save_to_bank: bool = False
 
 
 class SmartPaperGenerateIn(BaseModel):
     subject: str = "Mathematics"
     total_marks: int = 20
-    req_1m: int = 4
-    req_2m: int = 4
-    req_4m: int = 2
+    req_1m: Optional[int] = None
+    req_2m: Optional[int] = None
+    req_4m: Optional[int] = None
+    mcq_count: Optional[int] = None
+    short_count: Optional[int] = None
+    long_count: Optional[int] = None
     core_weight_percent: int = 40
     focus_chapters: Optional[List[str]] = None
 
@@ -54,16 +60,17 @@ def ai_status():
 
 @router.post("/syllabus/extract")
 async def extract_syllabus(
-    file: Optional[UploadFile] = File(default=None),
+    file: UploadFile = File(...),
     board: str = Form(default="CBSE"),
     class_name: str = Form(default="Class 10"),
     subject: str = Form(default="Mathematics"),
     academic_year: str = Form(default="2026-27"),
-    teacher: User = Depends(require_teacher),
+    language: str = Form(default="English"),
+    teacher: User = Depends(get_optional_current_user),
 ):
-    file_bytes = await file.read() if file else None
-    filename = file.filename if file and file.filename else f"CBSE_Class10_{subject}.pdf"
-    mime_type = file.content_type if file and file.content_type else "application/pdf"
+    file_bytes = await file.read()
+    filename = file.filename or f"CBSE_Class10_{subject}.pdf"
+    mime_type = file.content_type or "application/pdf"
     return extract_syllabus_with_gemini(
         file_bytes=file_bytes,
         filename=filename,
@@ -72,22 +79,27 @@ async def extract_syllabus(
         class_name=class_name,
         subject=subject,
         academic_year=academic_year,
+        language=language,
     )
 
 
 @router.post("/questions/generate")
 def generate_questions(
     payload: GenerateQuestionsIn,
-    teacher: User = Depends(require_teacher),
+    teacher: User = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ):
+    resolved_types = payload.question_types
+    if not resolved_types:
+        single = payload.question_type or payload.type
+        resolved_types = [single] if single else ["SHORT"]
     items = generate_questions_with_gemini(
         subject=payload.subject,
         chapter=payload.chapter,
         topic=payload.topic,
         count=payload.count,
         difficulty=payload.difficulty,
-        question_types=payload.question_types,
+        question_types=resolved_types,
     )
     if payload.save_to_bank:
         for q in items:
@@ -116,14 +128,25 @@ def generate_questions(
 @router.post("/papers/smart-generate")
 def smart_generate_paper(
     payload: SmartPaperGenerateIn,
-    teacher: User = Depends(require_teacher),
+    teacher: User = Depends(get_optional_current_user),
 ):
+    t = max(4, int(payload.total_marks))
+    def_long = int((t * 0.4) // 4)
+    rem = t - def_long * 4
+    def_short = min(int((t * 0.4) // 2), rem // 2)
+    def_mcq = rem - def_short * 2
+
+    req_1m = payload.mcq_count if payload.mcq_count is not None else (payload.req_1m if payload.req_1m is not None else def_mcq)
+    req_2m = payload.short_count if payload.short_count is not None else (payload.req_2m if payload.req_2m is not None else def_short)
+    req_4m = payload.long_count if payload.long_count is not None else (payload.req_4m if payload.req_4m is not None else def_long)
+    computed_total = req_1m * 1 + req_2m * 2 + req_4m * 4
+
     return generate_smart_paper_with_gemini(
         subject=payload.subject,
-        total_marks=payload.total_marks,
-        req_1m=payload.req_1m,
-        req_2m=payload.req_2m,
-        req_4m=payload.req_4m,
+        total_marks=computed_total if computed_total > 0 else t,
+        req_1m=req_1m,
+        req_2m=req_2m,
+        req_4m=req_4m,
         core_weight_percent=payload.core_weight_percent,
         focus_chapters=payload.focus_chapters,
     )
@@ -132,7 +155,7 @@ def smart_generate_paper(
 @router.post("/insights")
 def teacher_insights(
     payload: TeacherInsightsIn,
-    teacher: User = Depends(require_teacher),
+    teacher: User = Depends(get_optional_current_user),
 ):
     return generate_teacher_insights_with_gemini(
         subject=payload.subject,

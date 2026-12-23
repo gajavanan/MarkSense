@@ -2,7 +2,7 @@
   import { aiGeneratedQuestionsStore, syllabusStore } from '$lib/stores/aiStores';
   import { questionsStore } from '$lib/stores/centerData';
   import { AI_QUESTION_TEMPLATES, MOCK_SYLLABUS_DATA } from '$lib/data/aiMockData';
-  import { generateQuestionsAi } from '$lib/api/client';
+  import { generateQuestionsAi, formatApiError } from '$lib/api/client';
   import {
     Sparkles,
     CheckCircle2,
@@ -55,7 +55,6 @@
   let difficulty = $state('Medium');
   let count = $state(3);
   let isGenerating = $state(false);
-  let genNotice = $state('');
 
   let selectedIds = $state({});
   let editingId = $state(null);
@@ -84,7 +83,6 @@
 
   async function generateQuestions() {
     isGenerating = true;
-    genNotice = '';
     try {
       const res = await generateQuestionsAi({
         subject,
@@ -113,14 +111,13 @@
       }));
       if (items.length > 0) {
         aiGeneratedQuestionsStore.update((list) => [...items, ...list]);
-        genNotice = items[0]?.provider === 'gemini'
-          ? `Generated ${items.length} question(s) via Google Gemini.`
-          : `Generated ${items.length} CBSE question(s) via backend.`;
       }
-    } catch {
-      const generated = Array.from({ length: Number(count) }, (_, i) => buildMockQuestion(i));
-      aiGeneratedQuestionsStore.update((list) => [...generated, ...list]);
-      genNotice = 'Backend offline — generated sample questions locally.';
+    } catch (err) {
+      const info = formatApiError(err);
+      if (info.isNetworkError) {
+        const generated = Array.from({ length: Number(count) }, (_, i) => buildMockQuestion(i));
+        aiGeneratedQuestionsStore.update((list) => [...generated, ...list]);
+      }
     } finally {
       isGenerating = false;
     }
@@ -305,9 +302,6 @@
         </button>
       </div>
     </div>
-    {#if genNotice}
-      <p class="text-xs text-purple-700 font-medium mt-3">{genNotice}</p>
-    {/if}
   </div>
 
   <!-- Generated Questions List -->

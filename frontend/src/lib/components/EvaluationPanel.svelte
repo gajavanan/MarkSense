@@ -6,7 +6,6 @@
   import {
     Sparkles,
     CheckCircle2,
-    AlertTriangle,
     XCircle,
     Search,
     Check,
@@ -478,11 +477,6 @@
             {isUpdatingMarks ? 'Updating...' : 'Update Student Marks'}
           </button>
         </div>
-
-        <p class="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 flex items-center gap-1.5">
-          <AlertTriangle class="w-3.5 h-3.5 shrink-0" />
-          Human-in-the-Loop: AI marks remain draft suggestions until you click <strong>Update Student Marks</strong>.
-        </p>
 
         {#if bannerMsg}
           <div class="text-xs font-medium px-3 py-2 rounded-lg border {bannerType === 'error'

@@ -157,6 +157,24 @@ if (isBrowser) {
 // Backwards-compatible alias for any component reading $authStore
 export const authStore = currentUser;
 
+function syncBackendJwt(loginId, password) {
+  if (!isBrowser || !loginId || !password) return;
+  const baseUrl = import.meta.env?.VITE_API_BASE_URL || '/api/v1';
+  fetch(`${baseUrl}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ login_id: loginId, password })
+  })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (data?.access_token) {
+        window.localStorage.setItem('marksense_token', data.access_token);
+        window.localStorage.setItem('marksense_token_v2', data.access_token);
+      }
+    })
+    .catch(() => {});
+}
+
 export function login(loginId, password) {
   const cleanId = (loginId || '').trim().toLowerCase();
   const cleanPass = password || '';
@@ -189,24 +207,7 @@ export function login(loginId, password) {
   };
 
   currentUser.set(sessionUser);
-
-  // Sync JWT Bearer token with FastAPI backend in background for API endpoints
-  if (isBrowser) {
-    const baseUrl = import.meta.env?.VITE_API_BASE_URL || 'http://localhost:8000/api/v1';
-    fetch(`${baseUrl}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ login_id: match.loginId, password: cleanPass })
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data?.access_token) {
-          window.localStorage.setItem('marksense_token_v2', data.access_token);
-        }
-      })
-      .catch(() => {});
-  }
-
+  syncBackendJwt(match.loginId, cleanPass);
   return { ok: true, user: sessionUser };
 }
 
@@ -214,6 +215,7 @@ export function logout() {
   currentUser.set(null);
   if (isBrowser) {
     try {
+      window.localStorage.removeItem('marksense_token');
       window.localStorage.removeItem('marksense_token_v2');
     } catch {
       // ignore
@@ -243,6 +245,8 @@ export function jumpToUserDashboard(targetUser) {
     jumpedFromAdmin: true
   });
 
+  syncBackendJwt(match.loginId, match.password);
+
   const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   auditLogStore.update((logs) => [
     {
@@ -259,6 +263,7 @@ export function returnToAdmin() {
   const admin = creds.find((u) => u.role === 'admin') || {
     id: 'adm_01',
     loginId: 'Gaja200627',
+    password: 'GAja27',
     name: 'Gajavanan R',
     role: 'admin',
     batch: 'All',
@@ -276,6 +281,7 @@ export function returnToAdmin() {
     classLevel: admin.classLevel || 'Class 10',
     jumpedFromAdmin: false
   });
+  if (admin.password) syncBackendJwt(admin.loginId, admin.password);
 }
 
 export function createAccount({ name, role, batch, subject, loginId, password }) {

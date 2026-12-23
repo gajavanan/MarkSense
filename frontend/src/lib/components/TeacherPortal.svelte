@@ -1,10 +1,10 @@
 <script>
-  import { onMount } from 'svelte';
   import { currentUser } from '$lib/stores/auth';
   import {
     questionsStore,
     topicNotesStore,
     activePapersStore,
+    publishedPapersStore,
     markingAttemptStore,
     usersStore
   } from '$lib/stores/centerData';
@@ -16,7 +16,6 @@
   } from '$lib/data/seedData';
   import {
     apiClient,
-    getAiStatus,
     validatePaperAgainstBlueprint,
     generatePracticeRecommendations
   } from '$lib/api/client';
@@ -42,16 +41,6 @@
 
   let activeTab = $state('bank'); // 'bank' | 'blueprint' | 'marking' | 'practice' | 'notes' | 'ai_syllabus' | 'ai_paper' | 'ai_insights' | 'evaluation'
   let showQuestionGen = $state(false);
-  let aiStatus = $state({ connected: false, provider: 'Google Gemini', model: 'gemini-2.5-flash', loaded: false });
-
-  onMount(async () => {
-    try {
-      const data = await getAiStatus();
-      aiStatus = { ...data, loaded: true };
-    } catch {
-      aiStatus = { connected: false, provider: 'Google Gemini', model: 'gemini-2.5-flash', loaded: true };
-    }
-  });
 
   // ----------------- TAB 1: QUESTION BANK & APPROVAL -----------------
   let qbSubjectFilter = $state('All'); // 'All' | 'Mathematics' | 'Science'
@@ -270,15 +259,40 @@
     };
   });
 
+  let autoSelectNotice = $state('');
+
+  function computeSectionTargets(total) {
+    const t = Math.max(4, Math.round(Number(total) || 20));
+    const reqLong = Math.floor((t * 0.4) / 4);
+    const remAfterLong = t - reqLong * 4;
+    let reqShort = Math.floor((t * 0.4) / 2);
+    if (reqShort * 2 > remAfterLong) reqShort = Math.floor(remAfterLong / 2);
+    const reqMcq = remAfterLong - reqShort * 2;
+    return { reqMcq, reqShort, reqLong };
+  }
+
+  function onTargetMarksChange() {
+    const t = Math.max(4, Math.round(Number(bpTargetMarks) || 20));
+    const { reqMcq, reqShort, reqLong } = computeSectionTargets(t);
+    bpReq1m = reqMcq;
+    bpReq2m = reqShort;
+    bpReq4m = reqLong;
+    bpDurationMinutes = Math.max(15, Math.round(t * 1.5));
+    autoSelectNotice = '';
+    paperPublishedMsg = '';
+  }
+
   function switchBlueprintSubject(subj) {
     blueprintSubject = subj;
     selectedIds = [];
     bpTopicFilter = 'All';
     paperPublishedMsg = '';
+    autoSelectNotice = '';
   }
 
   function toggleQuestionSelection(id) {
     paperPublishedMsg = '';
+    autoSelectNotice = '';
     if (selectedIds.includes(id)) {
       selectedIds = selectedIds.filter((item) => item !== id);
     } else {
@@ -286,50 +300,98 @@
     }
   }
 
+  function roundRobinByChapter(list) {
+    const byChap = new Map();
+    for (const q of list) {
+      const key = q.chapter || q.topic || 'General';
+      if (!byChap.has(key)) byChap.set(key, []);
+      byChap.get(key).push(q);
+    }
+    const queues = Array.from(byChap.values());
+    const result = [];
+    let added = true;
+    while (added) {
+      added = false;
+      for (const queue of queues) {
+        if (queue.length > 0) {
+          result.push(queue.shift());
+          added = true;
+        }
+      }
+    }
+    return result;
+  }
+
   function autoSelectValidPaper() {
     paperPublishedMsg = '';
+    autoSelectNotice = '';
+
+    const target = Math.max(4, Math.round(Number(bpTargetMarks) || 20));
+    const sectionSum = Number(bpReq1m) * 1 + Number(bpReq2m) * 2 + Number(bpReq4m) * 4;
+    if (sectionSum !== target) {
+      const synced = computeSectionTargets(target);
+      bpReq1m = synced.reqMcq;
+      bpReq2m = synced.reqShort;
+      bpReq4m = synced.reqLong;
+    }
+
     const bp = activeBlueprint;
     const approvedPool = $questionsStore.filter(
       (q) => q.status === 'APPROVED' && q.subject === bp.subject
     );
     const coreTopics = bp.coreTopics || [];
-    const targetCoreMarks = Math.round(Number(bpTargetMarks) * ((Number(bpCoreMin) + Number(bpCoreMax)) / 200));
+    const isCoreQ = (q) => coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra');
 
-    const pickByType = (type, marks, count) => {
-      const core = approvedPool.filter((q) => q.type === type && q.marks === marks && coreTopics.includes(q.topic));
-      const nonCore = approvedPool.filter((q) => q.type === type && q.marks === marks && !coreTopics.includes(q.topic));
-      return { core, nonCore, count };
-    };
-
-    const p4 = pickByType('LONG', 4, Number(bpReq4m));
-    const p2 = pickByType('SHORT', 2, Number(bpReq2m));
-    const p1 = pickByType('MCQ', 1, Number(bpReq1m));
-
+    const coreTarget = Math.round(target * 0.4);
     const chosen = [];
+    const deficits = [];
     let currentCore = 0;
 
-    for (const group of [p4, p2, p1]) {
-      let remaining = group.count;
+    const groups = [
+      { label: '4m LONG', type: 'LONG', marks: 4, count: Number(bpReq4m) },
+      { label: '2m SHORT', type: 'SHORT', marks: 2, count: Number(bpReq2m) },
+      { label: '1m MCQ', type: 'MCQ', marks: 1, count: Number(bpReq1m) }
+    ];
+
+    for (const g of groups) {
+      const coreList = roundRobinByChapter(
+        approvedPool.filter((q) => q.type === g.type && q.marks === g.marks && isCoreQ(q))
+      );
+      const nonCoreList = roundRobinByChapter(
+        approvedPool.filter((q) => q.type === g.type && q.marks === g.marks && !isCoreQ(q))
+      );
+
+      let remaining = g.count;
       let cIdx = 0;
       let nIdx = 0;
-      const mVal = group.core[0]?.marks || group.nonCore[0]?.marks || 1;
+
       while (remaining > 0) {
-        if (currentCore + mVal <= targetCoreMarks && cIdx < group.core.length) {
-          chosen.push(group.core[cIdx++]);
-          currentCore += mVal;
-        } else if (nIdx < group.nonCore.length) {
-          chosen.push(group.nonCore[nIdx++]);
-        } else if (cIdx < group.core.length) {
-          chosen.push(group.core[cIdx++]);
-          currentCore += mVal;
+        const canAddCore = currentCore + g.marks <= coreTarget && cIdx < coreList.length;
+        if (canAddCore) {
+          chosen.push(coreList[cIdx++]);
+          currentCore += g.marks;
+        } else if (nIdx < nonCoreList.length) {
+          chosen.push(nonCoreList[nIdx++]);
+        } else if (cIdx < coreList.length) {
+          chosen.push(coreList[cIdx++]);
+          currentCore += g.marks;
         } else {
           break;
         }
         remaining--;
       }
+
+      if (remaining > 0) {
+        deficits.push(`${remaining} more approved ${g.label}`);
+      }
     }
 
     selectedIds = chosen.map((q) => q.id);
+
+    if (deficits.length > 0) {
+      const pickedMarks = chosen.reduce((sum, q) => sum + (Number(q.marks) || 0), 0);
+      autoSelectNotice = `Selected maximum valid subset (${pickedMarks}/${target}m). Add ${deficits.join(', ')} question(s) in ${bp.subject} to reach ${target}m.`;
+    }
   }
 
   async function publishPaper() {
@@ -372,11 +434,12 @@
       // Graceful local state fallback if backend is offline
     }
 
+    const paperId = `PV_${Date.now()}`;
     activePapersStore.update((current) => {
       const updated = { ...current };
       for (const b of batchesToAssign) {
         updated[b] = {
-          id: `PV_${Date.now()}`,
+          id: paperId,
           batch: b,
           title: bpTitle,
           subject: blueprintSubject,
@@ -388,6 +451,19 @@
       }
       return updated;
     });
+    publishedPapersStore.update((list) => [
+      {
+        id: paperId,
+        batch: targetBatch === 'Both Batches' ? 'Both' : targetBatch,
+        title: bpTitle,
+        subject: blueprintSubject,
+        totalMarks: Number(bpTargetMarks),
+        durationMinutes: Number(bpDurationMinutes),
+        durationSeconds,
+        questions: cleanQuestions
+      },
+      ...list
+    ]);
     paperPublishedMsg = `Published "${bpTitle}" (${bpTargetMarks}m, ${bpDurationMinutes}m) to ${targetBatch}.`;
   }
 
@@ -495,18 +571,7 @@
         <span class="text-xs font-mono px-2.5 py-0.5 rounded-md font-semibold bg-white/15 text-white border border-white/25">{$currentUser.loginId}</span>
         <span class="text-xs text-slate-200">&bull; {$currentUser.subject || 'Mathematics & Science'}</span>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <span
-          class="text-[11px] font-semibold px-2.5 py-1 rounded-full border {aiStatus.connected
-            ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/40'
-            : 'bg-amber-500/20 text-amber-200 border-amber-400/40'}"
-        >
-          {aiStatus.connected
-            ? `Gemini AI Connected • ${aiStatus.model}`
-            : 'Configure GEMINI_API_KEY in backend/.env'}
-        </span>
-        <span class="text-xs font-medium text-slate-200">Teacher Portal &bull; CBSE Class 10</span>
-      </div>
+      <span class="text-xs font-medium text-slate-200">Teacher Portal &bull; CBSE Class 10</span>
     </div>
   {/if}
 
@@ -833,7 +898,7 @@
           <div>
             <h2 class="text-base font-semibold text-slate-900">{activeBlueprint.title}</h2>
             <p class="text-xs text-slate-500">
-              Requires 4×1m MCQ, 4×2m SHORT, 2×4m LONG, 100% APPROVED, and 40% {activeBlueprint.coreTopicLabel}.
+              Requires {bpReq1m}×1m MCQ, {bpReq2m}×2m SHORT, {bpReq4m}×4m LONG, 100% APPROVED, and {bpCoreMin}%–{bpCoreMax}% {activeBlueprint.coreTopicLabel}.
             </p>
           </div>
           <div class="flex items-center gap-2">
@@ -844,7 +909,7 @@
                 ? 'bg-indigo-600 text-white'
                 : 'bg-slate-100 text-slate-700'}"
             >
-              Class 10 Mathematics (20m)
+              Class 10 Mathematics ({bpTargetMarks}m)
             </button>
             <button
               type="button"
@@ -853,7 +918,7 @@
                 ? 'bg-indigo-600 text-white'
                 : 'bg-slate-100 text-slate-700'}"
             >
-              Class 10 Science (20m)
+              Class 10 Science ({bpTargetMarks}m)
             </button>
           </div>
         </div>
@@ -961,7 +1026,7 @@
               </div>
               <div>
                 <label class="block font-semibold text-slate-600 mb-1" for="bp-marks">Target Marks</label>
-                <input id="bp-marks" type="number" min="10" max="80" bind:value={bpTargetMarks} class="w-full rounded border border-slate-300 px-2 py-1 bg-white" />
+                <input id="bp-marks" type="number" min="4" max="100" bind:value={bpTargetMarks} oninput={onTargetMarksChange} class="w-full rounded border border-slate-300 px-2 py-1 bg-white" />
               </div>
             </div>
             <div class="grid grid-cols-3 gap-2">
@@ -991,16 +1056,28 @@
           </div>
         {/if}
 
-        <div class="grid grid-cols-2 gap-3 text-center">
+        {#if autoSelectNotice}
+          <div class="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 font-medium">
+            {autoSelectNotice}
+          </div>
+        {/if}
+
+        <div class="grid grid-cols-3 gap-2.5 text-center">
           <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
-            <div class="text-xs text-slate-500">Total Marks</div>
-            <div class="text-xl font-bold {validation.totalMarks === Number(bpTargetMarks) ? 'text-emerald-600' : 'text-slate-900'}">
+            <div class="text-[11px] text-slate-500">Total Marks</div>
+            <div class="text-lg font-bold {validation.totalMarks === Number(bpTargetMarks) ? 'text-emerald-600' : 'text-slate-900'}">
               {validation.totalMarks} / {bpTargetMarks}
             </div>
           </div>
           <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
-            <div class="text-xs text-slate-500">Core Weight</div>
-            <div class="text-xl font-bold {validation.corePercent >= Number(bpCoreMin) && validation.corePercent <= Number(bpCoreMax) ? 'text-emerald-600' : 'text-slate-900'}">
+            <div class="text-[11px] text-slate-500">Duration</div>
+            <div class="text-lg font-bold text-indigo-600">
+              {bpDurationMinutes} Mins
+            </div>
+          </div>
+          <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+            <div class="text-[11px] text-slate-500">Core Weight</div>
+            <div class="text-lg font-bold {validation.corePercent >= Number(bpCoreMin) && validation.corePercent <= Number(bpCoreMax) ? 'text-emerald-600' : 'text-slate-900'}">
               {validation.corePercent}%
             </div>
           </div>
@@ -1391,7 +1468,15 @@
       {/if}
     </div>
   {:else if activeTab === 'ai_paper'}
-    <SmartPaperGenerator />
+    <SmartPaperGenerator
+      syncedSubject={blueprintSubject}
+      syncedMarks={Number(bpTargetMarks)}
+      syncedMcq={Number(bpReq1m)}
+      syncedShort={Number(bpReq2m)}
+      syncedLong={Number(bpReq4m)}
+      syncedDuration={Number(bpDurationMinutes)}
+      syncedBatch={targetBatch === 'Batch B' ? 'Batch B' : 'Batch A'}
+    />
   {:else if activeTab === 'ai_insights'}
     <TeacherInsightsDashboard />
   {:else if activeTab === 'evaluation'}

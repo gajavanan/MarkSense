@@ -1,5 +1,5 @@
 <script>
-  import { getTeacherInsightsAi } from '$lib/api/client';
+  import { getTeacherInsightsAi, formatApiError } from '$lib/api/client';
   import { Sparkles, Users, TrendingUp, AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-svelte';
 
   let batchFilter = $state('All'); // 'All' | 'Batch A' | 'Batch B'
@@ -54,8 +54,13 @@
       });
       if (res?.headline_insight) aiHeadline = res.headline_insight;
       if (Array.isArray(res?.next_class_drills)) aiDrills = res.next_class_drills;
-    } catch {
-      aiHeadline = '"18 students are struggling with Factorisation. Conduct an additional revision session."';
+    } catch (err) {
+      const info = formatApiError(err);
+      if (!info.isNetworkError) {
+        aiHeadline = `Error (${info.status || 'API'}): ${info.message}`;
+      } else {
+        aiHeadline = 'Backend offline — showing cached insight: "18 students are struggling with Factorisation. Conduct an additional revision session."';
+      }
     } finally {
       isRefreshing = false;
     }

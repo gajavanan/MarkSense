@@ -33,14 +33,14 @@ def _to_utc(dt: datetime) -> datetime:
     return dt
 
 
-@router.get("/dashboard")
-def student_dashboard(
-    student: User = Depends(require_student),
-    db: Session = Depends(get_db),
-):
+def _serialize_student_papers(db: Session, batch: str):
     active_papers = (
         db.query(PaperVersion)
-        .filter(PaperVersion.is_active == True, PaperVersion.batch == student.batch)
+        .filter(
+            PaperVersion.is_active == True,
+            PaperVersion.batch.in_([batch, "Both"]),
+        )
+        .order_by(PaperVersion.created_at.desc())
         .all()
     )
     assigned_out = []
@@ -75,6 +75,23 @@ def student_dashboard(
                 ],
             )
         )
+    return assigned_out
+
+
+@router.get("/assessments")
+def student_assessments(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    return _serialize_student_papers(db, student.batch)
+
+
+@router.get("/dashboard")
+def student_dashboard(
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    assigned_out = _serialize_student_papers(db, student.batch)
 
     # Released attempts only for topic mastery
     released_atts = (

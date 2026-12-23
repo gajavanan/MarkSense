@@ -1,19 +1,62 @@
 import axios from 'axios';
 
+export function getAuthToken() {
+  if (typeof window === 'undefined') return '';
+  try {
+    const direct =
+      window.localStorage.getItem('marksense_token') ||
+      window.localStorage.getItem('marksense_token_v2') ||
+      window.localStorage.getItem('access_token') ||
+      window.localStorage.getItem('token');
+    if (direct) return direct;
+
+    const session1 = JSON.parse(window.localStorage.getItem('marksense_session') || '{}');
+    if (session1?.token) return session1.token;
+
+    const session2 = JSON.parse(window.localStorage.getItem('marksense_session_v2') || '{}');
+    if (session2?.token) return session2.token;
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
+export function formatApiError(err) {
+  if (err?.isNetworkError) {
+    return { isNetworkError: true, message: err.message || 'Backend server is unreachable.' };
+  }
+  const hasResponse = Boolean(err?.response);
+  if (!hasResponse && (err?.name === 'TypeError' || err?.code === 'ERR_NETWORK' || err?.code === 'ECONNABORTED')) {
+    return { isNetworkError: true, message: 'Backend server is unreachable.' };
+  }
+  const detail =
+    err?.detail ||
+    (typeof err?.response?.data?.detail === 'string' && err.response.data.detail) ||
+    (Array.isArray(err?.response?.data?.detail) &&
+      err.response.data.detail.map((d) => d.msg).join('; ')) ||
+    err?.message ||
+    (err?.response?.status ? `HTTP ${err.response.status}` : 'Unexpected API error');
+  return { isNetworkError: false, status: err?.response?.status || err?.status, message: detail };
+}
+
+export const API_BASE_URL =
+  import.meta.env?.VITE_API_BASE_URL || '/api/v1';
+
 export const apiClient = axios.create({
-  baseURL: import.meta.env?.VITE_API_BASE_URL || 'http://localhost:8000/api/v1',
-  timeout: 10000,
+  baseURL: API_BASE_URL,
+  timeout: 60000,
   headers: {
     'Content-Type': 'application/json'
   }
 });
 
 apiClient.interceptors.request.use((config) => {
-  if (typeof window !== 'undefined') {
-    const token = window.localStorage.getItem('marksense_token_v2');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
-    }
+  const token = getAuthToken();
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  if (config.data instanceof FormData) {
+    delete config.headers['Content-Type'];
   }
   return config;
 });
@@ -211,10 +254,40 @@ export async function getAiStatus() {
 }
 
 export async function extractSyllabusAi(formData) {
-  const res = await apiClient.post('/ai/syllabus/extract', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
-  });
-  return res.data;
+  const headers = {};
+  const token = getAuthToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response;
+  try {
+    // Do NOT set Content-Type manually; browser adds multipart/form-data boundary automatically
+    response = await fetch(`${API_BASE_URL}/ai/syllabus/extract`, {
+      method: 'POST',
+      headers,
+      body: formData
+    });
+  } catch (networkErr) {
+    const err = new Error('Backend server is unreachable at http://127.0.0.1:8000.');
+    err.isNetworkError = true;
+    err.cause = networkErr;
+    throw err;
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail =
+      (typeof data?.detail === 'string' && data.detail) ||
+      (Array.isArray(data?.detail) && data.detail.map((d) => d.msg).join('; ')) ||
+      `Request failed with HTTP ${response.status}`;
+    const err = new Error(detail);
+    err.status = response.status;
+    err.isNetworkError = false;
+    err.detail = detail;
+    throw err;
+  }
+  return data;
 }
 
 export async function generateQuestionsAi(payload) {
@@ -236,5 +309,11 @@ export async function aiEvaluateSubmission(attemptId, questionId = null) {
   const res = await apiClient.post(`/teacher/evaluations/${attemptId}/ai-evaluate`, {
     question_id: questionId
   });
+  return res.data;
+}
+
+
+export async function getStudentAssessments() {
+  const res = await apiClient.get('/student/assessments');
   return res.data;
 }
