@@ -20,6 +20,7 @@
   let showPassword = $state(false);
   let errorMsg = $state('');
   let showDemoPanel = $state(false);
+  let isSubmitting = $state(false);
 
   const DEMO_ACCOUNTS = [
     { label: 'Admin (Gajavanan R)', id: 'Gaja200627', pass: 'GAja27', icon: Shield },
@@ -28,22 +29,34 @@
     { label: 'New Student (Kavya)', id: 'Kavy201129', pass: 'KAvy29', icon: Sparkles }
   ];
 
-  function handleSubmit(e) {
+  async function handleSubmit(e) {
     e.preventDefault();
+    if (isSubmitting) return;
     errorMsg = '';
-    const res = login(loginId, password);
-    if (!res.ok) {
-      errorMsg = res.error;
+    isSubmitting = true;
+    try {
+      const res = await login(loginId, password);
+      if (!res.ok) {
+        errorMsg = res.error;
+      }
+    } finally {
+      isSubmitting = false;
     }
   }
 
-  function quickFillAndSignIn(id, pass) {
+  async function quickFillAndSignIn(id, pass) {
+    if (isSubmitting) return;
     loginId = id;
     password = pass;
     errorMsg = '';
-    const res = login(id, pass);
-    if (!res.ok) {
-      errorMsg = res.error;
+    isSubmitting = true;
+    try {
+      const res = await login(id, pass);
+      if (!res.ok) {
+        errorMsg = res.error;
+      }
+    } finally {
+      isSubmitting = false;
     }
   }
 </script>
@@ -118,9 +131,10 @@
 
         <button
           type="submit"
-          class="w-full py-2.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
+          disabled={isSubmitting}
+          class="w-full py-2.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
         >
-          Sign In
+          {isSubmitting ? 'Signing In...' : 'Sign In'}
         </button>
 
         <p class="text-[11px] text-center text-slate-500 pt-1">
@@ -165,3 +179,10 @@
     </div>
   </div>
 </div>
+
+<style>
+  :global(input::-ms-reveal),
+  :global(input::-ms-clear) {
+    display: none;
+  }
+</style>

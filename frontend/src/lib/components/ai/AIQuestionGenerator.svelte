@@ -46,6 +46,7 @@
     '3-mark',
     '4-mark',
     '5-mark',
+    '10-mark',
     'Application-based',
     'Competency-based'
   ];
@@ -55,6 +56,15 @@
   let difficulty = $state('Medium');
   let count = $state(3);
   let isGenerating = $state(false);
+
+  function onQuestionTypeChange() {
+    if (questionType === 'MCQ' || questionType === '1-mark') marks = 1;
+    else if (questionType === '2-mark') marks = 2;
+    else if (questionType === '3-mark') marks = 3;
+    else if (questionType === '4-mark') marks = 4;
+    else if (questionType === '5-mark') marks = 5;
+    else if (questionType === '10-mark') marks = 10;
+  }
 
   let selectedIds = $state({});
   let editingId = $state(null);
@@ -89,6 +99,7 @@
         chapter: selectedChapter || subject,
         topic: selectedTopic || selectedChapter || subject,
         count: Number(count),
+        marks: Math.max(1, Math.min(20, Math.round(Number(marks) || 1))),
         difficulty,
         question_types: [questionType],
         save_to_bank: false
@@ -123,14 +134,16 @@
     }
   }
 
-  function mapTypeForBank(qType) {
+  function mapTypeForBank(qType, rawMarks) {
     if (qType === 'MCQ') return 'MCQ';
-    if (qType === '4-mark' || qType === '5-mark') return 'LONG';
+    if (qType === '4-mark' || qType === '5-mark' || qType === '10-mark' || Number(rawMarks) >= 4) return 'LONG';
     return 'SHORT';
   }
 
   function mapMarksForBank(qType, rawMarks) {
-    const t = mapTypeForBank(qType);
+    const parsed = Math.round(Number(rawMarks) || 0);
+    if (parsed >= 1 && parsed <= 20) return parsed;
+    const t = mapTypeForBank(qType, rawMarks);
     if (t === 'MCQ') return 1;
     if (t === 'LONG') return 4;
     return 2;
@@ -139,8 +152,12 @@
   function pushToQuestionBank(q) {
     questionsStore.update((bank) => {
       if (bank.some((item) => item.id === q.id)) return bank;
-      const bankType = mapTypeForBank(q.questionType);
+      const bankType = mapTypeForBank(q.questionType, q.marks);
       const bankMarks = mapMarksForBank(q.questionType, q.marks);
+      const scheme = (q.markingScheme || []).map((s) => ({
+        step: s.step || s.criterion || 'Evaluation step',
+        marks: Number(s.marks) || 0
+      }));
       return [
         {
           id: q.id,
@@ -153,7 +170,8 @@
           status: 'APPROVED',
           prompt: q.prompt,
           answerKey: q.answer,
-          rubric: q.markingScheme.map((s) => ({
+          markingScheme: scheme,
+          rubric: scheme.map((s) => ({
             criterion: s.step,
             marks: s.marks
           }))
@@ -259,7 +277,7 @@
 
       <div>
         <label class="block text-xs font-semibold text-slate-600 mb-1" for="aiq-type">Question Type</label>
-        <select id="aiq-type" bind:value={questionType} class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
+        <select id="aiq-type" bind:value={questionType} onchange={onQuestionTypeChange} class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white">
           {#each QUESTION_TYPES as qt}
             <option value={qt}>{qt}</option>
           {/each}
@@ -267,8 +285,21 @@
       </div>
 
       <div>
-        <label class="block text-xs font-semibold text-slate-600 mb-1" for="aiq-marks">Marks</label>
-        <input id="aiq-marks" type="number" min="1" max="5" bind:value={marks} class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        <label class="block text-xs font-semibold text-slate-600 mb-1" for="aiq-marks">Marks (1–20)</label>
+        <input id="aiq-marks" type="number" min="1" max="20" step="1" bind:value={marks} class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+        <div class="flex flex-wrap gap-1 mt-1.5">
+          {#each [1, 2, 3, 4, 5, 10] as preset}
+            <button
+              type="button"
+              onclick={() => (marks = preset)}
+              class="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer {Number(marks) === preset
+                ? 'bg-purple-600 text-white border-purple-600'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-purple-50'}"
+            >
+              {preset}m
+            </button>
+          {/each}
+        </div>
       </div>
 
       <div>

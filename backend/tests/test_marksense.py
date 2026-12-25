@@ -354,3 +354,441 @@ def test_9_gemini_ai_router_and_mocked_service(monkeypatch):
         assert q_body["marks"] == 2
         assert q_body["provider"] == "gemini"
         assert sum(s["marks"] for s in q_body["marking_scheme"]) == 2.0
+
+
+def test_10_unified_student_roster_and_diya_patel_eval():
+    with TestClient(app) as c:
+        adm_tok = c.post("/api/v1/auth/login", json={"login_id": "Gaja200627", "password": "GAja27"}).json()["access_token"]
+        tch_tok = c.post("/api/v1/auth/login", json={"login_id": "Meer198814", "password": "MEer14"}).json()["access_token"]
+        a_headers = {"Authorization": f"Bearer {adm_tok}"}
+        t_headers = {"Authorization": f"Bearer {tch_tok}"}
+
+        # 1. Unified teacher student roster includes Diya Patel (STU_A02 / Diya201102, Batch A) and no duplicate student_id
+        t_students = c.get("/api/v1/teacher/students", headers=t_headers)
+        assert t_students.status_code == 200, t_students.text
+        roster = t_students.json()
+        sids = [s["student_id"] for s in roster]
+        assert len(sids) == len(set(sids)), "Duplicate student_id found in /teacher/students"
+        diya = next(s for s in roster if s["student_id"] == "STU_A02")
+        assert diya["full_name"] == "Diya Patel"
+        assert diya["login_id"] == "Diya201102"
+        assert diya["batch"] == "Batch A"
+
+        # 2. Admin overview and users include Diya Patel with unique student_ids
+        overview = c.get("/api/v1/admin/overview", headers=a_headers)
+        assert overview.status_code == 200, overview.text
+        ov_students = overview.json()["students"]
+        ov_ids = [s["student_id"] for s in ov_students]
+        assert len(ov_ids) == len(set(ov_ids))
+        assert any(s["student_id"] == "STU_A02" and s["full_name"] == "Diya Patel" for s in ov_students)
+
+        adm_users = c.get("/api/v1/admin/users", headers=a_headers)
+        assert adm_users.status_code == 200, adm_users.text
+        assert any(u["id"] == "STU_A02" and u["name"] == "Diya Patel" and u["login_id"] == "Diya201102" for u in adm_users.json())
+
+        # 3. Teacher evaluations list & detail return Diya Patel's full evaluation record (by attempt_id and student_id)
+        evals = c.get("/api/v1/teacher/evaluations", headers=t_headers)
+        assert evals.status_code == 200, evals.text
+        eval_list = evals.json()
+        diya_eval = next(e for e in eval_list if e["student_id"] == "STU_A02")
+        assert diya_eval["student_name"] == "Diya Patel"
+        assert diya_eval["batch"] == "Batch A"
+        assert diya_eval["subject"] == "Science"
+        assert diya_eval["topic"] == "Electricity"
+        assert diya_eval["typed_answer"]
+        assert diya_eval["expected_answer"] == "R = 6 Ω"
+        assert isinstance(diya_eval["marking_scheme"], list) and len(diya_eval["marking_scheme"]) >= 1
+        assert isinstance(diya_eval["ai_breakdown"], list) and len(diya_eval["ai_breakdown"]) >= 1
+        assert diya_eval["eval_status"] in {"PENDING", "AI_EVALUATED", "FINALIZED"}
+
+        detail_by_att = c.get(f"/api/v1/teacher/evaluations/{diya_eval['attempt_id']}", headers=t_headers)
+        assert detail_by_att.status_code == 200
+        assert detail_by_att.json()["student_id"] == "STU_A02"
+
+        detail_by_stu = c.get("/api/v1/teacher/evaluations/STU_A02", headers=t_headers)
+        assert detail_by_stu.status_code == 200
+        assert detail_by_stu.json()["student_name"] == "Diya Patel"
+
+
+def test_11_dynamic_paper_submit_and_teacher_evaluation_queue():
+    from app.models import PaperQuestion, SavedAnswer, QuestionMark
+
+    with TestClient(app) as c:
+        tch_tok = c.post("/api/v1/auth/login", json={"login_id": "Meer198814", "password": "MEer14"}).json()["access_token"]
+        stu_tok = c.post("/api/v1/auth/login", json={"login_id": "Diya201201", "password": "DIya01"}).json()["access_token"]
+        t_headers = {"Authorization": f"Bearer {tch_tok}"}
+        s_headers = {"Authorization": f"Bearer {stu_tok}"}
+
+        qs = c.get("/api/v1/teacher/questions", headers=t_headers).json()
+        sci_app = [q for q in qs if q["subject"] == "Science" and q["status"] == "APPROVED"]
+        core_topics = {"Chemical Reactions & Equations", "Acids, Bases and Salts", "Life Processes", "Electricity"}
+        core_long = [q["id"] for q in sci_app if q["type"] == "LONG" and q["topic"] in core_topics][:2]  # 8m
+        non_core_mcq = [q["id"] for q in sci_app if q["type"] == "MCQ" and q["topic"] not in core_topics][:4]  # 4m
+        non_core_short = [q["id"] for q in sci_app if q["type"] == "SHORT" and q["topic"] not in core_topics][:4]  # 8m
+        q_ids = non_core_mcq + non_core_short + core_long
+
+        pub = c.post(
+            "/api/v1/teacher/papers/publish",
+            headers=t_headers,
+            json={
+                "title": "Weekly Board Practice Test #15",
+                "subject": "Science",
+                "batch": "Batch B",
+                "duration_minutes": 30,
+                "question_ids": q_ids,
+                "rules": {
+                    "title": "Weekly Board Practice Test #15",
+                    "subject": "Science",
+                    "target_total_marks": 20,
+                    "req_1m_mcq": 4,
+                    "req_2m_short": 4,
+                    "req_4m_long": 2,
+                    "core_weight_min": 35,
+                    "core_weight_max": 45,
+                    "duration_minutes": 30,
+                    "target_batch": "Batch B",
+                },
+            },
+        )
+        assert pub.status_code == 200, pub.text
+        paper_id = pub.json()["paper_id"]
+
+        # Submit dynamic paper directly via /assessments/{paper_id}/submit with mixed MCQ + written answers
+        answers = []
+        for idx, qid in enumerate(q_ids):
+            if idx < 4:
+                answers.append({"question_id": qid, "selected_option": "(A) Option 1", "flagged": False})
+            else:
+                answers.append({"question_id": qid, "written_answer": "Step-by-step science answer.", "flagged": False})
+
+        sub_res = c.post(f"/api/v1/student/assessments/{paper_id}/submit", headers=s_headers, json={"answers": answers})
+        assert sub_res.status_code == 200, sub_res.text
+        att_id = sub_res.json()["id"]
+        assert sub_res.json()["status"] == "SUBMITTED"
+        assert sub_res.json()["paper_title"] == "Weekly Board Practice Test #15"
+
+        try:
+            # Verify it appears immediately at the TOP of GET /api/v1/teacher/evaluations
+            evals = c.get("/api/v1/teacher/evaluations", headers=t_headers)
+            assert evals.status_code == 200, evals.text
+            eval_list = evals.json()
+            assert eval_list[0]["attempt_id"] == att_id
+            assert eval_list[0]["paper_id"] == paper_id
+            assert eval_list[0]["paper_title"] == "Weekly Board Practice Test #15"
+            assert eval_list[0]["student_id"] == "STU_B01"
+            assert len(eval_list[0]["questions"]) == len(q_ids)
+
+            # AI Evaluate dynamic paper
+            ai_res = c.post(f"/api/v1/teacher/evaluations/{att_id}/ai-evaluate", headers=t_headers, json={})
+            assert ai_res.status_code == 200, ai_res.text
+            assert ai_res.json()["status"] == "AI_EVALUATED"
+
+            # Finalize marks in 0.5-mark increments
+            updates = [
+                {
+                    "question_id": q["question_id"],
+                    "awarded_marks": min(q["max_marks"], 1.0 if q["max_marks"] >= 1.0 else 0.5),
+                    "teacher_feedback": "Checked",
+                }
+                for q in ai_res.json()["questions"]
+            ]
+            fin = c.patch(f"/api/v1/teacher/evaluations/{att_id}/marks", headers=t_headers, json={"updates": updates})
+            assert fin.status_code == 200, fin.text
+            assert fin.json()["submission"]["eval_status"] == "FINALIZED"
+
+            # Student dashboard reflects FINALIZED
+            stu_papers = c.get("/api/v1/student/assessments", headers=s_headers).json()
+            matched_paper = next(p for p in stu_papers if p["id"] == paper_id)
+            assert matched_paper["attempt_status"] == "FINALIZED"
+        finally:
+            db = SessionLocal()
+            try:
+                db.query(SavedAnswer).filter(SavedAnswer.attempt_id == att_id).delete()
+                db.query(QuestionMark).filter(QuestionMark.attempt_id == att_id).delete()
+                db.query(Attempt).filter(Attempt.id == att_id).delete()
+                db.query(PaperQuestion).filter(PaperQuestion.paper_id == paper_id).delete()
+                db.query(PaperVersion).filter(PaperVersion.id == paper_id).delete()
+                db.commit()
+            finally:
+                db.close()
+
+
+def test_12_gibberish_zero_marks_and_student_evaluated_sheet():
+    from app.ai_evaluator import evaluate_question_rubric, is_gibberish_answer
+    from app.services.gemini_service import evaluate_submission_with_gemini
+
+    # 1. Gibberish detection strictly assigns 0 marks (no 0.5 step credit) & gives improvement_suggestion
+    lcm_q = {
+        "id": "Q_TEST_LCM",
+        "prompt": "Find LCM(12, 30) using HCF or prime factorisation.",
+        "type": "SHORT",
+        "marks": 2.0,
+        "topic": "Real Numbers",
+        "answer_key": "60",
+        "marking_scheme": [
+            {"step": "Prime factorisation / LCM formula", "marks": 1.0},
+            {"step": "Final answer 60", "marks": 1.0},
+        ],
+    }
+    assert is_gibberish_answer("hvkhbkj", lcm_q) is True
+    assert is_gibberish_answer("asdfgh qwerty", lcm_q) is True
+    assert is_gibberish_answer("LCM(12, 30) = 60", lcm_q) is False
+    assert is_gibberish_answer("Using Ohm law V = IR, R = 6", lcm_q) is False
+
+    res_det = evaluate_question_rubric(lcm_q, "hvkhbkj")
+    assert res_det["ai_suggested_marks"] == 0.0
+    assert res_det["ai_feedback"] == "No valid working or concept shown"
+    assert "lcm" in res_det["improvement_suggestion"].lower()
+    assert "60" in res_det["improvement_suggestion"]
+
+    res_gem = evaluate_submission_with_gemini(lcm_q, "hvkhbkj")
+    assert res_gem["ai_suggested_marks"] == 0.0
+    assert res_gem["ai_feedback"] == "No valid working or concept shown"
+
+    # 2. Student evaluated sheet endpoints return full solution & suggestions and enforce ownership
+    with TestClient(app) as c:
+        aara_tok = c.post("/api/v1/auth/login", json={"login_id": "Aara201101", "password": "AAra01"}).json()["access_token"]
+        diya_tok = c.post("/api/v1/auth/login", json={"login_id": "Diya201201", "password": "DIya01"}).json()["access_token"]
+        a_headers = {"Authorization": f"Bearer {aara_tok}"}
+        d_headers = {"Authorization": f"Bearer {diya_tok}"}
+
+        r_by_att = c.get("/api/v1/student/attempts/ATT_8801", headers=a_headers)
+        assert r_by_att.status_code == 200, r_by_att.text
+        body = r_by_att.json()
+        assert body["attempt_id"] == "ATT_8801"
+        assert len(body["questions"]) >= 1
+        for q in body["questions"]:
+            assert "question_id" in q
+            assert "question_text" in q
+            assert "subject" in q
+            assert "topic" in q
+            assert "question_type" in q
+            assert "student_answer" in q
+            assert "correct_answer" in q and q["correct_answer"] != ""
+            assert "model_solution" in q and q["model_solution"] != ""
+            assert "awarded_marks" in q
+            assert "max_marks" in q
+            assert "is_correct" in q
+            assert "step_feedback" in q
+            if q["question_type"] in {"SHORT", "LONG"}:
+                assert q["improvement_suggestion"]
+
+        r_by_paper = c.get(f"/api/v1/student/assessments/{body['paper_id']}/result", headers=a_headers)
+        assert r_by_paper.status_code == 200
+        assert r_by_paper.json()["paper_id"] == body["paper_id"]
+
+        # Another student blocked from accessing Aarav's evaluated sheet
+        assert c.get("/api/v1/student/attempts/ATT_8801", headers=d_headers).status_code == 403
+
+
+def test_13_all_60_students_login_including_hars201121():
+    from app.seed import BATCH_A_NAMES, BATCH_B_NAMES, _name_prefixes, _derive_student_password
+
+    with TestClient(app) as c:
+        # Explicit spot checks including case-insensitive Login ID + exact password
+        spot_checks = [
+            ("Aara201101", "AAra01", "STU_A01"),
+            ("Diya201102", "DIya02", "STU_A02"),
+            ("Ishi201104", "IShi04", "STU_A04"),
+            ("Hars201121", "HArs21", "STU_A21"),
+            (" hars201121 ", "HArs21", "STU_A21"),
+            ("Kavy201129", "KAvy29", "STU_A29"),
+            ("Diya201201", "DIya01", "STU_B01"),
+            ("Nith201230", "NIth30", "STU_B30"),
+        ]
+        for lid, pw, expected_id in spot_checks:
+            r = c.post("/api/v1/auth/login", json={"login_id": lid, "password": pw})
+            assert r.status_code == 200, f"{lid} failed: {r.status_code} {r.text}"
+            body = r.json()
+            assert body["access_token"]
+            assert body["user"]["id"] == expected_id
+            assert body["user"]["role"] == "student"
+
+        # Wrong password case must fail
+        r_bad = c.post("/api/v1/auth/login", json={"login_id": "Hars201121", "password": "hars21"})
+        assert r_bad.status_code == 401
+
+        # Verify ALL 60 seeded student accounts exist in DB with exact Login IDs & valid password hashes
+        from app.security import verify_password
+        from app.models import User
+
+        db = SessionLocal()
+        try:
+            for idx, name in enumerate(BATCH_A_NAMES, start=1):
+                p4, _ = _name_prefixes(name)
+                num = f"{idx:02d}"
+                lid = f"{p4}2011{num}"
+                pw = _derive_student_password(lid)
+                u = db.query(User).filter(User.id == f"STU_A{num}").first()
+                assert u is not None and u.login_id == lid and u.active, f"Missing/mismatch {lid}"
+                assert verify_password(pw, u.password_hash), f"Bad hash for {lid}"
+
+            for idx, name in enumerate(BATCH_B_NAMES, start=1):
+                p4, _ = _name_prefixes(name)
+                num = f"{idx:02d}"
+                lid = f"{p4}2012{num}"
+                pw = _derive_student_password(lid)
+                u = db.query(User).filter(User.id == f"STU_B{num}").first()
+                assert u is not None and u.login_id == lid and u.active, f"Missing/mismatch {lid}"
+                assert verify_password(pw, u.password_hash), f"Bad hash for {lid}"
+        finally:
+            db.close()
+
+
+def test_14_custom_question_marks_and_overrides():
+    from app.models import Question, PaperVersion, PaperQuestion, Attempt, SavedAnswer, QuestionMark
+
+    with TestClient(app) as c:
+        t_tok = c.post("/api/v1/auth/login", json={"login_id": "Meer198814", "password": "MEer14"}).json()["access_token"]
+        s_tok = c.post("/api/v1/auth/login", json={"login_id": "Diya201201", "password": "DIya01"}).json()["access_token"]
+        t_headers = {"Authorization": f"Bearer {t_tok}"}
+        s_headers = {"Authorization": f"Bearer {s_tok}"}
+
+        qs = c.get("/api/v1/teacher/questions", headers=t_headers).json()
+        sci_app = [q for q in qs if q["subject"] == "Science" and q["status"] == "APPROVED"]
+        core_topics = {"Chemical Reactions & Equations", "Acids, Bases and Salts", "Life Processes", "Electricity"}
+        target_long = next(q for q in sci_app if q["type"] == "LONG" and q["topic"] in core_topics)
+        orig_marks = target_long["marks"]
+        orig_scheme = target_long["marking_scheme"]
+
+        paper_id = None
+        att_id = None
+        try:
+            # 1. PATCH /api/v1/teacher/questions/{id} -> change 4m to 5m and 10m
+            p5 = c.patch(
+                f"/api/v1/teacher/questions/{target_long['id']}",
+                headers=t_headers,
+                json={"marks": 5},
+            )
+            assert p5.status_code == 200, p5.text
+            assert p5.json()["marks"] == 5
+            assert round(sum(float(s["marks"]) for s in p5.json()["marking_scheme"]), 2) == 5.0
+
+            p10 = c.patch(
+                f"/api/v1/teacher/questions/{target_long['id']}",
+                headers=t_headers,
+                json={"marks": 10},
+            )
+            assert p10.status_code == 200, p10.text
+            assert p10.json()["marks"] == 10
+            assert round(sum(float(s["marks"]) for s in p10.json()["marking_scheme"]), 2) == 10.0
+
+            # Restore bank question back to original 4m so paper override test checks per-paper override cleanly
+            restore = c.patch(
+                f"/api/v1/teacher/questions/{target_long['id']}",
+                headers=t_headers,
+                json={"marks": orig_marks, "marking_scheme": orig_scheme},
+            )
+            assert restore.status_code == 200
+
+            # 2. Validate & publish custom paper with 1 x 10m LONG (overridden from 4m) + 4 x 1m MCQ + 5 x 2m SHORT = 24m
+            # Core weight = 10 / 24 = 42% (within 35% - 45%)
+            non_core_mcq = [q["id"] for q in sci_app if q["type"] == "MCQ" and q["topic"] not in core_topics][:4]
+            non_core_short = [q["id"] for q in sci_app if q["type"] == "SHORT" and q["topic"] not in core_topics][:5]
+            q_ids = non_core_mcq + non_core_short + [target_long["id"]]
+            overrides = {target_long["id"]: 10}
+            rules = {
+                "title": "Custom 10m Long Test",
+                "subject": "Science",
+                "target_total_marks": 24,
+                "req_1m_mcq": 4,
+                "req_2m_short": 4,
+                "req_4m_long": 2,
+                "core_weight_min": 35,
+                "core_weight_max": 45,
+                "duration_minutes": 36,
+                "target_batch": "Batch B",
+            }
+            val_res = c.post(
+                "/api/v1/teacher/papers/validate",
+                headers=t_headers,
+                json={"subject": "Science", "question_ids": q_ids, "rules": rules, "question_marks_overrides": overrides},
+            )
+            assert val_res.status_code == 200, val_res.text
+            assert val_res.json()["valid"] is True, val_res.json()
+            assert val_res.json()["total_marks"] == 24
+
+            pub_res = c.post(
+                "/api/v1/teacher/papers/publish",
+                headers=t_headers,
+                json={
+                    "title": "Custom 10m Long Test",
+                    "subject": "Science",
+                    "batch": "Batch B",
+                    "duration_minutes": 36,
+                    "question_ids": q_ids,
+                    "rules": rules,
+                    "question_marks_overrides": overrides,
+                },
+            )
+            assert pub_res.status_code == 200, pub_res.text
+            paper_id = pub_res.json()["paper_id"]
+            assert pub_res.json()["total_marks"] == 24
+
+            # Verify student sees exact 10m on overridden question
+            stu_papers = c.get("/api/v1/student/assessments", headers=s_headers).json()
+            custom_p = next(p for p in stu_papers if p["id"] == paper_id)
+            assert custom_p["total_marks"] == 24
+            long_q_stu = next(q for q in custom_p["questions"] if q["id"] == target_long["id"])
+            assert long_q_stu["marks"] == 10
+
+            # Submit & grade up to 10.0 in 0.5 increments; 10.5 must be rejected
+            answers = [{"question_id": qid, "written_answer": "Detailed science derivation and steps."} for qid in q_ids]
+            sub_res = c.post(f"/api/v1/student/assessments/{paper_id}/submit", headers=s_headers, json={"answers": answers})
+            assert sub_res.status_code == 200, sub_res.text
+            att_id = sub_res.json()["id"]
+
+            bad_grade = c.patch(
+                f"/api/v1/teacher/evaluations/{att_id}/marks",
+                headers=t_headers,
+                json={"updates": [{"question_id": target_long["id"], "awarded_marks": 10.5, "teacher_feedback": "Too high"}]},
+            )
+            assert bad_grade.status_code == 400
+
+            good_grade = c.patch(
+                f"/api/v1/teacher/evaluations/{att_id}/marks",
+                headers=t_headers,
+                json={"updates": [{"question_id": target_long["id"], "awarded_marks": 7.5, "teacher_feedback": "Strong steps"}]},
+            )
+            assert good_grade.status_code == 200, good_grade.text
+            graded_q = next(q for q in good_grade.json()["submission"]["questions"] if q["question_id"] == target_long["id"])
+            assert graded_q["max_marks"] == 10.0
+            assert graded_q["awarded_marks"] == 7.5
+
+            # 3. AI question generation for 5m and 10m
+            for target_m in (5, 10):
+                ai_q = c.post(
+                    "/api/v1/ai/questions/generate",
+                    headers=t_headers,
+                    json={
+                        "subject": "Science",
+                        "chapter": "Electricity",
+                        "topic": "Ohm's Law",
+                        "count": 1,
+                        "marks": target_m,
+                        "difficulty": "Hard",
+                        "question_types": [f"{target_m}-mark"],
+                        "save_to_bank": False,
+                    },
+                )
+                assert ai_q.status_code == 200, ai_q.text
+                gen = ai_q.json()["questions"][0]
+                assert gen["marks"] == target_m
+                assert round(sum(float(s["marks"]) for s in gen["marking_scheme"]), 2) == float(target_m)
+        finally:
+            db = SessionLocal()
+            try:
+                q_row = db.query(Question).filter(Question.id == target_long["id"]).first()
+                if q_row:
+                    q_row.marks = orig_marks
+                    q_row.marking_scheme = orig_scheme
+                if att_id:
+                    db.query(SavedAnswer).filter(SavedAnswer.attempt_id == att_id).delete()
+                    db.query(QuestionMark).filter(QuestionMark.attempt_id == att_id).delete()
+                    db.query(Attempt).filter(Attempt.id == att_id).delete()
+                if paper_id:
+                    db.query(PaperQuestion).filter(PaperQuestion.paper_id == paper_id).delete()
+                    db.query(PaperVersion).filter(PaperVersion.id == paper_id).delete()
+                db.commit()
+            finally:
+                db.close()

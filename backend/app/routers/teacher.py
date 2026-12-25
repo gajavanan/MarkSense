@@ -17,6 +17,7 @@ from app.models import (
 )
 from app.schemas import (
     QuestionCreate,
+    QuestionUpdate,
     QuestionTeacherOut,
     PaperValidateRequest,
     PaperPublishRequest,
@@ -29,15 +30,24 @@ from app.schemas import (
     MarkUpdateRequestIn,
 )
 from app.security import require_teacher, get_optional_current_user
-from app.ai_evaluator import round_half
+from app.ai_evaluator import build_improvement_suggestion, round_half
 from app.services.gemini_service import evaluate_submission_with_gemini
 from app.analytics import (
     validate_blueprint,
     compute_topic_estimate,
     generate_practice_recommendations,
+    collect_unified_students,
 )
 
 router = APIRouter(prefix="/teacher", tags=["Teacher"])
+
+
+@router.get("/students")
+def list_teacher_students(
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    return collect_unified_students(db)
 
 
 @router.get("/questions", response_model=list[QuestionTeacherOut])
@@ -103,6 +113,107 @@ def create_question(
     )
 
 
+def _scale_marking_scheme(raw_scheme, new_marks: int) -> list[dict]:
+    """Scale a question's marking scheme steps in 0.5-mark increments to sum to new_marks."""
+    target = float(max(1, min(20, int(new_marks))))
+    items = [s for s in (raw_scheme or []) if isinstance(s, dict) or isinstance(s, str)]
+    if not items:
+        if target == 1.0:
+            return [{"step": "Correct answer / concept stated", "marks": 1.0}]
+        if target <= 2.0:
+            return [
+                {"step": "Formula / concept setup", "marks": round_half(target / 2.0)},
+                {"step": "Accurate calculation & final answer", "marks": round_half(target - round_half(target / 2.0))},
+            ]
+        first = round_half(max(0.5, round_half(target * 0.25)))
+        last = round_half(max(0.5, round_half(target * 0.25)))
+        mid = round_half(max(0.5, target - first - last))
+        return [
+            {"step": "Formula / theorem / concept statement", "marks": first},
+            {"step": "Detailed derivation / step-by-step working", "marks": mid},
+            {"step": "Final boxed answer with proper units", "marks": round_half(target - first - mid)},
+        ]
+
+    parsed = []
+    for s in items:
+        if isinstance(s, dict):
+            label = str(s.get("step") or s.get("criterion") or "Evaluation step")
+            m = float(s.get("marks") or 0)
+        else:
+            label = str(s)
+            m = 0.0
+        parsed.append({"step": label, "marks": max(0.0, m)})
+
+    orig_sum = sum(p["marks"] for p in parsed)
+    if orig_sum <= 0:
+        per = round_half(target / len(parsed))
+        scaled = [{"step": p["step"], "marks": per} for p in parsed]
+    else:
+        scaled = [
+            {"step": p["step"], "marks": round_half((p["marks"] / orig_sum) * target)}
+            for p in parsed
+        ]
+
+    # Rebalance rounding residual onto the step with the largest marks (or last step)
+    residual = round_half(target - sum(p["marks"] for p in scaled))
+    if residual != 0 and scaled:
+        idx = max(range(len(scaled)), key=lambda i: scaled[i]["marks"])
+        candidate = round_half(scaled[idx]["marks"] + residual)
+        if candidate >= 0:
+            scaled[idx]["marks"] = candidate
+        else:
+            scaled[-1]["marks"] = max(0.0, round_half(scaled[-1]["marks"] + residual))
+    return scaled
+
+
+@router.patch("/questions/{question_id}", response_model=QuestionTeacherOut)
+def update_question(
+    question_id: str,
+    payload: QuestionUpdate,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Question).filter(Question.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found")
+
+    marks_changed = payload.marks is not None and int(payload.marks) != int(q.marks)
+    if payload.marks is not None:
+        q.marks = int(payload.marks)
+    if payload.marking_scheme is not None:
+        q.marking_scheme = payload.marking_scheme
+    elif marks_changed:
+        q.marking_scheme = _scale_marking_scheme(q.marking_scheme, q.marks)
+
+    if payload.prompt is not None:
+        q.prompt = payload.prompt
+    if payload.answer_key is not None:
+        q.answer_key = payload.answer_key
+    if payload.difficulty is not None:
+        q.difficulty = payload.difficulty
+    if payload.type is not None:
+        q.type = payload.type
+    if payload.status is not None:
+        q.status = payload.status
+
+    db.commit()
+    db.refresh(q)
+    return QuestionTeacherOut(
+        id=q.id,
+        subject=q.subject,
+        chapter=q.chapter,
+        topic=q.topic,
+        type=q.type,
+        marks=q.marks,
+        difficulty=q.difficulty,
+        status=q.status,
+        prompt=q.prompt,
+        options=q.options,
+        answer_key=q.answer_key,
+        marking_scheme=q.marking_scheme or [],
+    )
+
+
 @router.patch("/questions/{question_id}/approve")
 def approve_question(
     question_id: str,
@@ -117,6 +228,63 @@ def approve_question(
     return {"ok": True, "id": q.id, "status": q.status}
 
 
+@router.get("/papers")
+def list_teacher_papers(
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    papers = (
+        db.query(PaperVersion)
+        .filter(PaperVersion.is_active == True)
+        .order_by(PaperVersion.created_at.desc())
+        .all()
+    )
+    all_students = db.query(User).filter(User.role == "student", User.active == True).all()
+
+    out = []
+    for p in papers:
+        target_students = (
+            all_students
+            if p.batch in {"Both", "Both Batches", "All"}
+            else [s for s in all_students if s.batch == p.batch]
+        )
+        submitted_atts = (
+            db.query(Attempt)
+            .filter(
+                Attempt.paper_id == p.id,
+                Attempt.status.in_(["SUBMITTED", "GRADED"]),
+            )
+            .all()
+        )
+        submitted_ids = {a.student_id for a in submitted_atts}
+        pending = [
+            {
+                "id": s.id,
+                "login_id": s.login_id,
+                "name": s.name,
+                "batch": s.batch,
+            }
+            for s in target_students
+            if s.id not in submitted_ids
+        ]
+        attended_count = len([s for s in target_students if s.id in submitted_ids])
+        out.append(
+            {
+                "id": p.id,
+                "title": p.title,
+                "subject": p.subject,
+                "batch": p.batch,
+                "duration_minutes": p.duration_minutes,
+                "total_marks": p.total_marks,
+                "created_at": p.created_at,
+                "attended_count": attended_count,
+                "pending_count": len(pending),
+                "pending_students": pending,
+            }
+        )
+    return out
+
+
 @router.post("/papers/validate", response_model=BlueprintValidationOut)
 def validate_paper(
     payload: PaperValidateRequest,
@@ -126,7 +294,7 @@ def validate_paper(
     qs = db.query(Question).filter(Question.id.in_(payload.question_ids)).all()
     if len(qs) != len(payload.question_ids):
         raise HTTPException(status_code=400, detail="One or more question IDs not found")
-    return validate_blueprint(qs, payload.rules)
+    return validate_blueprint(qs, payload.rules, payload.question_marks_overrides)
 
 
 @router.post("/papers/publish")
@@ -138,12 +306,22 @@ def publish_paper(
     qs = db.query(Question).filter(Question.id.in_(payload.question_ids)).all()
     if len(qs) != len(payload.question_ids):
         raise HTTPException(status_code=400, detail="One or more question IDs not found")
+    raw_overrides = payload.question_marks_overrides or {}
+    overrides: dict[str, int] = {}
+    for k, v in raw_overrides.items():
+        if v is None:
+            continue
+        iv = int(v)
+        if iv < 1 or iv > 20:
+            raise HTTPException(status_code=400, detail=f"Override marks for {k} must be between 1 and 20")
+        overrides[k] = iv
+
     rules = payload.rules
     if rules is None:
-        c1 = sum(1 for q in qs if q.type == "MCQ" and q.marks == 1)
-        c2 = sum(1 for q in qs if q.type == "SHORT" and q.marks == 2)
-        c4 = sum(1 for q in qs if q.type == "LONG" and q.marks == 4)
-        dyn_total = sum(q.marks for q in qs)
+        c1 = sum(1 for q in qs if q.type == "MCQ")
+        c2 = sum(1 for q in qs if q.type == "SHORT")
+        c4 = sum(1 for q in qs if q.type == "LONG")
+        dyn_total = sum(overrides.get(q.id, q.marks) for q in qs)
         scaled_dur = payload.duration_minutes or max(15, round(dyn_total * 1.5))
         rules = {
             "title": payload.title,
@@ -157,7 +335,7 @@ def publish_paper(
             "duration_minutes": scaled_dur,
             "target_batch": payload.batch,
         }
-    check = validate_blueprint(qs, rules)
+    check = validate_blueprint(qs, rules, overrides)
     if not check["valid"]:
         raise HTTPException(status_code=400, detail={"errors": check["errors"]})
 
@@ -187,7 +365,14 @@ def publish_paper(
         )
         db.add(pv)
         for idx, qid in enumerate(payload.question_ids, start=1):
-            db.add(PaperQuestion(paper_id=pid, question_id=qid, order_index=idx))
+            db.add(
+                PaperQuestion(
+                    paper_id=pid,
+                    question_id=qid,
+                    order_index=idx,
+                    marks_override=overrides.get(qid),
+                )
+            )
         created_ids.append(pid)
 
     db.commit()
@@ -475,6 +660,63 @@ def _format_marking_scheme(raw_scheme) -> List[str]:
     return out
 
 
+def _derive_eval_stage(status_code: str) -> str:
+    if status_code == "UPDATED_FINALIZED":
+        return "FINALIZED"
+    if status_code == "AI_EVALUATED":
+        return "AI_EVALUATED"
+    return "PENDING"
+
+
+def _ensure_attempt_question_marks(db: Session, att: Attempt) -> None:
+    """Ensure every question in a dynamic or pre-seeded attempt has a QuestionMark row."""
+    existing_qids = {
+        qm.question_id
+        for qm in db.query(QuestionMark).filter(QuestionMark.attempt_id == att.id).all()
+    }
+    pqs = (
+        db.query(PaperQuestion)
+        .filter(PaperQuestion.paper_id == att.paper_id)
+        .order_by(PaperQuestion.order_index)
+        .all()
+    )
+    saved_map = {
+        sa.question_id: sa
+        for sa in db.query(SavedAnswer).filter(SavedAnswer.attempt_id == att.id).all()
+    }
+    added = False
+    for pq in pqs:
+        q = pq.question
+        if not q or q.id in existing_qids:
+            continue
+        eff_marks = float(pq.marks_override if getattr(pq, "marks_override", None) is not None else q.marks)
+        ans_text = (saved_map[q.id].answer_text if q.id in saved_map else "").strip()
+        if q.type == "MCQ":
+            is_correct = ans_text.lower() == (q.answer_key or "").strip().lower()
+            db.add(
+                QuestionMark(
+                    attempt_id=att.id,
+                    question_id=q.id,
+                    max_marks=eff_marks,
+                    awarded_marks=eff_marks if is_correct else 0.0,
+                    status="AUTO_GRADED",
+                )
+            )
+        else:
+            db.add(
+                QuestionMark(
+                    attempt_id=att.id,
+                    question_id=q.id,
+                    max_marks=eff_marks,
+                    awarded_marks=None,
+                    status="PENDING_TEACHER",
+                )
+            )
+        added = True
+    if added:
+        db.commit()
+
+
 def _serialize_submission_eval(db: Session, att: Attempt) -> StudentSubmissionEvalOut:
     stu = db.query(User).filter(User.id == att.student_id).first()
     paper = db.query(PaperVersion).filter(PaperVersion.id == att.paper_id).first()
@@ -487,14 +729,39 @@ def _serialize_submission_eval(db: Session, att: Attempt) -> StudentSubmissionEv
     q_out: List[QuestionEvaluationOut] = []
     total_awarded = 0.0
     total_possible = 0.0
+    seen_qids = set()
 
     for qm in qmarks:
         q = qm.question
         if not q:
             continue
-        total_possible += float(qm.max_marks or q.marks)
+        seen_qids.add(q.id)
+        max_m = float(qm.max_marks or q.marks)
+        total_possible += max_m
         if qm.awarded_marks is not None:
             total_awarded += float(qm.awarded_marks)
+        raw_ans = saved_map.get(q.id, "")
+        is_mcq = q.type == "MCQ"
+
+        q_dict = {
+            "prompt": q.prompt,
+            "type": q.type,
+            "marks": max_m,
+            "topic": q.topic,
+            "answer_key": q.answer_key or "",
+            "marking_scheme": q.marking_scheme or [],
+        }
+        missing_q_steps = [
+            str(st.get("step_label") or "")
+            for st in (qm.ai_step_breakdown or [])
+            if isinstance(st, dict) and not st.get("earned")
+        ]
+        q_suggestion = ""
+        if str(q.type).upper() != "MCQ":
+            q_suggestion = (
+                (getattr(qm, "improvement_suggestion", None) or "").strip()
+                or build_improvement_suggestion(q_dict, qm.awarded_marks, max_m, missing_q_steps)
+            )
 
         q_out.append(
             QuestionEvaluationOut(
@@ -502,9 +769,12 @@ def _serialize_submission_eval(db: Session, att: Attempt) -> StudentSubmissionEv
                 section=_section_label(q),
                 topic=q.topic,
                 type=q.type,
-                max_marks=float(qm.max_marks or q.marks),
+                max_marks=max_m,
                 prompt=q.prompt,
-                student_answer=saved_map.get(q.id, ""),
+                student_answer=raw_ans,
+                selected_option=raw_ans if is_mcq else None,
+                written_answer=None if is_mcq else raw_ans,
+                auto_score=qm.awarded_marks if is_mcq else None,
                 answer_key=q.answer_key or "",
                 marking_scheme=_format_marking_scheme(q.marking_scheme),
                 ai_suggested_marks=qm.ai_suggested_marks,
@@ -512,10 +782,58 @@ def _serialize_submission_eval(db: Session, att: Attempt) -> StudentSubmissionEv
                 ai_confidence_label=qm.ai_confidence_label,
                 ai_step_breakdown=qm.ai_step_breakdown,
                 ai_feedback=qm.ai_feedback,
+                improvement_suggestion=q_suggestion,
                 awarded_marks=qm.awarded_marks,
                 teacher_feedback=qm.teacher_feedback,
             )
         )
+
+    # Fallback: include any PaperQuestion missing from QuestionMark (e.g. newly submitted / dynamic paper)
+    pqs = (
+        db.query(PaperQuestion)
+        .filter(PaperQuestion.paper_id == att.paper_id)
+        .order_by(PaperQuestion.order_index)
+        .all()
+    )
+    for pq in pqs:
+        q = pq.question
+        if not q or q.id in seen_qids:
+            continue
+        max_m = float(pq.marks_override if getattr(pq, "marks_override", None) is not None else q.marks)
+        total_possible += max_m
+        raw_ans = saved_map.get(q.id, "")
+        is_mcq = q.type == "MCQ"
+        auto_score = None
+        if is_mcq:
+            auto_score = max_m if raw_ans.strip().lower() == (q.answer_key or "").strip().lower() else 0.0
+            total_awarded += auto_score
+        q_out.append(
+            QuestionEvaluationOut(
+                question_id=q.id,
+                section=_section_label(q),
+                topic=q.topic,
+                type=q.type,
+                max_marks=max_m,
+                prompt=q.prompt,
+                student_answer=raw_ans,
+                selected_option=raw_ans if is_mcq else None,
+                written_answer=None if is_mcq else raw_ans,
+                auto_score=auto_score,
+                answer_key=q.answer_key or "",
+                marking_scheme=_format_marking_scheme(q.marking_scheme),
+                awarded_marks=auto_score,
+                teacher_feedback="",
+            )
+        )
+
+    # Pick the primary written question (SHORT/LONG) for top-level card summary, or first question
+    primary_q = next((q for q in q_out if q.type in {"SHORT", "LONG"}), q_out[0] if q_out else None)
+    status_code = _derive_eval_status(att)
+    missing_steps = [
+        st.step_label
+        for st in ((primary_q.ai_step_breakdown if primary_q else None) or [])
+        if not (st["earned"] if isinstance(st, dict) else st.earned)
+    ]
 
     return StudentSubmissionEvalOut(
         attempt_id=att.id,
@@ -526,7 +844,22 @@ def _serialize_submission_eval(db: Session, att: Attempt) -> StudentSubmissionEv
         paper_id=att.paper_id,
         paper_title=paper.title if paper else att.paper_id,
         subject=paper.subject if paper else "Mathematics",
-        status=_derive_eval_status(att),
+        total_marks=float(paper.total_marks if paper and paper.total_marks else total_possible),
+        submitted_at=att.submitted_at or att.started_at,
+        topic=primary_q.topic if primary_q else "",
+        question_prompt=primary_q.prompt if primary_q else "",
+        max_marks=primary_q.max_marks if primary_q else 0.0,
+        typed_answer=primary_q.student_answer if primary_q else "",
+        expected_answer=primary_q.answer_key if primary_q else "",
+        marking_scheme=primary_q.marking_scheme if primary_q else [],
+        ai_breakdown=primary_q.ai_step_breakdown if primary_q else None,
+        ai_suggested_marks=primary_q.ai_suggested_marks if primary_q else None,
+        ai_feedback=primary_q.ai_feedback if primary_q else None,
+        missing_steps=missing_steps,
+        mistakes=[st.note if not isinstance(st, dict) else st.get("note", "") for st in ((primary_q.ai_step_breakdown if primary_q else None) or []) if not (st["earned"] if isinstance(st, dict) else st.earned)],
+        teacher_awarded=(primary_q.awarded_marks if primary_q else None),
+        status=status_code,
+        eval_status=_derive_eval_stage(status_code),
         total_awarded=round_half(total_awarded),
         total_possible=round_half(total_possible),
         questions=q_out,
@@ -538,24 +871,54 @@ def list_evaluations(
     batch: Optional[str] = None,
     paper_id: Optional[str] = None,
     status: Optional[str] = None,
+    student_id: Optional[str] = None,
     teacher: User = Depends(require_teacher),
     db: Session = Depends(get_db),
 ):
-    atts = (
+    # Query ALL submitted/evaluated/finalized/graded attempts across ALL papers (no hardcoded paper filter)
+    all_atts = (
         db.query(Attempt)
-        .filter(Attempt.status.in_(["SUBMITTED", "GRADED"]))
-        .order_by(Attempt.started_at.desc())
+        .filter(Attempt.status.in_(["SUBMITTED", "AI_EVALUATED", "FINALIZED", "GRADED"]))
+        .order_by(Attempt.submitted_at.desc(), Attempt.started_at.desc())
         .all()
     )
+
+    # Also include any attempt with saved answers or marks not yet caught above
+    seen_att_ids = {a.id for a in all_atts}
+    ans_att_ids = {aid for (aid,) in db.query(SavedAnswer.attempt_id).distinct().all()}
+    qm_att_ids = {aid for (aid,) in db.query(QuestionMark.attempt_id).distinct().all()}
+    extra_ids = (ans_att_ids | qm_att_ids) - seen_att_ids
+    if extra_ids:
+        extras = (
+            db.query(Attempt)
+            .filter(Attempt.id.in_(extra_ids))
+            .order_by(Attempt.submitted_at.desc(), Attempt.started_at.desc())
+            .all()
+        )
+        all_atts.extend(extras)
+
+    # Sort strictly newest submitted_at first (falling back to started_at)
+    def _sort_key(a: Attempt):
+        ts = a.submitted_at or a.started_at
+        return ts.timestamp() if ts else 0.0
+
+    all_atts.sort(key=_sort_key, reverse=True)
+
     results: List[StudentSubmissionEvalOut] = []
-    for att in atts:
+    for att in all_atts:
+        if student_id and att.student_id != student_id:
+            continue
         serialized = _serialize_submission_eval(db, att)
         if batch and batch != "All" and serialized.batch != batch:
             continue
         if paper_id and paper_id != "All" and serialized.paper_id != paper_id:
             continue
-        if status and status != "All" and serialized.status != status:
-            continue
+        if status and status != "All":
+            allowed = {serialized.status, serialized.eval_status}
+            if serialized.eval_status == "PENDING":
+                allowed.add("SUBMITTED")
+            if status not in allowed:
+                continue
         results.append(serialized)
     return results
 
@@ -567,6 +930,16 @@ def get_evaluation_detail(
     db: Session = Depends(get_db),
 ):
     att = db.query(Attempt).filter(Attempt.id == attempt_id).first()
+    if not att:
+        # Also allow lookup by student_id so clicking a roster student returns their real evaluation
+        stu_atts = (
+            db.query(Attempt)
+            .filter(Attempt.student_id == attempt_id)
+            .order_by(Attempt.submitted_at.desc(), Attempt.started_at.desc())
+            .all()
+        )
+        submitted = [a for a in stu_atts if a.status in {"SUBMITTED", "AI_EVALUATED", "FINALIZED", "GRADED"}]
+        att = submitted[0] if submitted else (stu_atts[0] if stu_atts else None)
     if not att:
         raise HTTPException(status_code=404, detail="Submission attempt not found")
     return _serialize_submission_eval(db, att)
@@ -583,6 +956,7 @@ def ai_evaluate_submission(
     if not att:
         raise HTTPException(status_code=404, detail="Submission attempt not found")
 
+    _ensure_attempt_question_marks(db, att)
     target_qid = payload.question_id if payload else None
     qmarks = db.query(QuestionMark).filter(QuestionMark.attempt_id == att.id).all()
     saved_map = {
@@ -614,6 +988,7 @@ def ai_evaluate_submission(
         qm.ai_confidence_label = eval_res["ai_confidence_label"]
         qm.ai_step_breakdown = eval_res["ai_step_breakdown"]
         qm.ai_feedback = eval_res["ai_feedback"]
+        qm.improvement_suggestion = eval_res.get("improvement_suggestion") or ""
 
     if att.eval_status != "UPDATED_FINALIZED":
         att.eval_status = "AI_EVALUATED"
@@ -634,6 +1009,7 @@ def update_evaluation_marks(
     if not att:
         raise HTTPException(status_code=404, detail="Submission attempt not found")
 
+    _ensure_attempt_question_marks(db, att)
     qm_map = {
         qm.question_id: qm
         for qm in db.query(QuestionMark).filter(QuestionMark.attempt_id == att.id).all()
@@ -659,6 +1035,25 @@ def update_evaluation_marks(
         qm.awarded_marks = round_half(val)
         qm.teacher_feedback = item.teacher_feedback or ""
         qm.status = "GRADED"
+        if qm.question and str(qm.question.type).upper() != "MCQ" and not (getattr(qm, "improvement_suggestion", None) or "").strip():
+            missing_q_steps = [
+                str(st.get("step_label") or "")
+                for st in (qm.ai_step_breakdown or [])
+                if isinstance(st, dict) and not st.get("earned")
+            ]
+            qm.improvement_suggestion = build_improvement_suggestion(
+                {
+                    "prompt": qm.question.prompt,
+                    "type": qm.question.type,
+                    "marks": max_m,
+                    "topic": qm.question.topic,
+                    "answer_key": qm.question.answer_key or "",
+                    "marking_scheme": qm.question.marking_scheme or [],
+                },
+                qm.awarded_marks,
+                max_m,
+                missing_q_steps,
+            )
 
     # Human-in-the-Loop finalization: only now does the attempt count toward student analytics
     att.eval_status = "UPDATED_FINALIZED"

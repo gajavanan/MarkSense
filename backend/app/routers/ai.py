@@ -40,6 +40,7 @@ class SmartPaperGenerateIn(BaseModel):
     mcq_count: Optional[int] = None
     short_count: Optional[int] = None
     long_count: Optional[int] = None
+    long_marks: int = 4
     core_weight_percent: int = 40
     focus_chapters: Optional[List[str]] = None
 
@@ -100,6 +101,7 @@ def generate_questions(
         count=payload.count,
         difficulty=payload.difficulty,
         question_types=resolved_types,
+        marks=payload.marks,
     )
     if payload.save_to_bank:
         for q in items:
@@ -131,15 +133,16 @@ def smart_generate_paper(
     teacher: User = Depends(get_optional_current_user),
 ):
     t = max(4, int(payload.total_marks))
-    def_long = int((t * 0.4) // 4)
-    rem = t - def_long * 4
+    eff_long_marks = max(1, min(20, int(payload.long_marks or 4)))
+    def_long = int((t * 0.4) // eff_long_marks)
+    rem = t - def_long * eff_long_marks
     def_short = min(int((t * 0.4) // 2), rem // 2)
     def_mcq = rem - def_short * 2
 
     req_1m = payload.mcq_count if payload.mcq_count is not None else (payload.req_1m if payload.req_1m is not None else def_mcq)
     req_2m = payload.short_count if payload.short_count is not None else (payload.req_2m if payload.req_2m is not None else def_short)
     req_4m = payload.long_count if payload.long_count is not None else (payload.req_4m if payload.req_4m is not None else def_long)
-    computed_total = req_1m * 1 + req_2m * 2 + req_4m * 4
+    computed_total = req_1m * 1 + req_2m * 2 + req_4m * eff_long_marks
 
     return generate_smart_paper_with_gemini(
         subject=payload.subject,
@@ -147,6 +150,7 @@ def smart_generate_paper(
         req_1m=req_1m,
         req_2m=req_2m,
         req_4m=req_4m,
+        long_marks=eff_long_marks,
         core_weight_percent=payload.core_weight_percent,
         focus_chapters=payload.focus_chapters,
     )

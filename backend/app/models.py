@@ -91,6 +91,7 @@ class PaperQuestion(Base):
     paper_id = Column(String, ForeignKey("paper_versions.id"), nullable=False, index=True)
     question_id = Column(String, ForeignKey("questions.id"), nullable=False)
     order_index = Column(Integer, nullable=False)
+    marks_override = Column(Integer, nullable=True)
 
     paper = relationship("PaperVersion", back_populates="paper_questions")
     question = relationship("Question")
@@ -142,6 +143,7 @@ class QuestionMark(Base):
     ai_confidence_label = Column(String, nullable=True)
     ai_step_breakdown = Column(JSON, nullable=True)
     ai_feedback = Column(Text, nullable=True)
+    improvement_suggestion = Column(Text, nullable=True)
 
     attempt = relationship("Attempt", back_populates="question_marks")
     question = relationship("Question")

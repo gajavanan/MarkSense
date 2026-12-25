@@ -9,7 +9,7 @@ load_dotenv(dotenv_path=Path(__file__).resolve().parent.parent / ".env", overrid
 
 from app.config import settings
 from app.database import Base, engine, SessionLocal
-from app.seed import seed_database, ensure_subject_papers
+from app.seed import seed_database, ensure_subject_papers, ensure_roster_and_evaluations, ensure_seeded_credentials
 from app.routers import auth, admin, teacher, student, ai
 
 
@@ -36,6 +36,13 @@ def _ensure_evaluation_columns():
             alters.append("ALTER TABLE question_marks ADD COLUMN ai_step_breakdown JSON")
         if "ai_feedback" not in qm_cols:
             alters.append("ALTER TABLE question_marks ADD COLUMN ai_feedback TEXT")
+        if "improvement_suggestion" not in qm_cols:
+            alters.append("ALTER TABLE question_marks ADD COLUMN improvement_suggestion TEXT")
+
+    if "paper_questions" in tables:
+        pq_cols = {c["name"] for c in inspector.get_columns("paper_questions")}
+        if "marks_override" not in pq_cols:
+            alters.append("ALTER TABLE paper_questions ADD COLUMN marks_override INTEGER")
 
     if alters:
         with engine.begin() as conn:
@@ -51,6 +58,8 @@ async def lifespan(app: FastAPI):
     try:
         seed_database(db)
         ensure_subject_papers(db)
+        ensure_roster_and_evaluations(db)
+        ensure_seeded_credentials(db)
     finally:
         db.close()
     yield

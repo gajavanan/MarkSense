@@ -30,17 +30,18 @@ def finalize_attempt_in_db(db: Session, attempt: Attempt) -> Attempt:
         if pq.question_id in existing_marks:
             continue
         q: Question = pq.question
+        eff_marks = float(pq.marks_override if getattr(pq, "marks_override", None) is not None else q.marks)
         saved = saved_map.get(q.id)
         ans_text = (saved.answer_text if saved else "").strip()
 
         if q.type == "MCQ":
             is_correct = ans_text.lower() == (q.answer_key or "").strip().lower()
-            awarded = float(q.marks) if is_correct else 0.0
+            awarded = eff_marks if is_correct else 0.0
             db.add(
                 QuestionMark(
                     attempt_id=attempt.id,
                     question_id=q.id,
-                    max_marks=float(q.marks),
+                    max_marks=eff_marks,
                     awarded_marks=awarded,
                     status="AUTO_GRADED",
                 )
@@ -51,7 +52,7 @@ def finalize_attempt_in_db(db: Session, attempt: Attempt) -> Attempt:
                 QuestionMark(
                     attempt_id=attempt.id,
                     question_id=q.id,
-                    max_marks=float(q.marks),
+                    max_marks=eff_marks,
                     awarded_marks=None,
                     status="PENDING_TEACHER",
                 )
@@ -61,7 +62,10 @@ def finalize_attempt_in_db(db: Session, attempt: Attempt) -> Attempt:
     attempt.submitted_at = datetime.now(timezone.utc)
     if not has_written:
         attempt.status = "GRADED"
+        attempt.eval_status = "UPDATED_FINALIZED"
         attempt.released = True
+    elif attempt.eval_status not in {"AI_EVALUATED", "UPDATED_FINALIZED"}:
+        attempt.eval_status = "PENDING_AI_EVAL"
 
     db.commit()
     db.refresh(attempt)

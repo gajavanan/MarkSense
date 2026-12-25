@@ -1,11 +1,15 @@
 <script>
+  import { onMount } from 'svelte';
   import {
     usersStore,
     auditLogStore,
     questionsStore,
     completedTestsStore,
-    topicNotesStore
+    topicNotesStore,
+    mergeStudentsIntoUsers
   } from '$lib/stores/centerData';
+  import { apiClient } from '$lib/api/client';
+  import { openStudentEvaluation } from '$lib/stores/evaluationStore';
   import {
     TEACHER_ACTIVITY,
     STUDENT_ACTIVITY,
@@ -59,8 +63,45 @@
     }
   }
 
-  let studentActivityList = $derived(
-    STUDENT_ACTIVITY.map((stu) => {
+  // Sync unified student list from /admin/overview when backend is reachable
+  onMount(async () => {
+    try {
+      const res = await apiClient.get('/admin/overview');
+      if (Array.isArray(res.data?.students)) {
+        mergeStudentsIntoUsers(res.data.students);
+      }
+    } catch {
+      // Offline fallback uses STUDENT_ACTIVITY + usersStore
+    }
+  });
+
+  function openEvaluateForStudent(s) {
+    openStudentEvaluation(s.id, 'evaluation');
+    jumpToUserDashboard({ id: 'tch_01', loginId: 'Meer198814' });
+  }
+
+  let studentActivityList = $derived.by(() => {
+    const byId = new Map();
+    for (const stu of STUDENT_ACTIVITY) {
+      byId.set(stu.id, stu);
+    }
+    for (const u of $usersStore) {
+      if ((u.role || '').toUpperCase() !== 'STUDENT') continue;
+      const existing = byId.get(u.id);
+      byId.set(u.id, {
+        id: u.id,
+        name: u.full_name || u.name || existing?.name || u.id,
+        loginId: u.login_id || u.loginId || existing?.loginId || u.id,
+        batch: u.batch || existing?.batch || 'Batch A',
+        lastActive: existing?.lastActive || 'Recently',
+        completedTestsCount: u.completed_tests_count ?? existing?.completedTestsCount ?? 0,
+        w13Status: u.w13_status || existing?.w13Status || 'Not Started',
+        avgMasteryPercent:
+          u.avg_mastery_percent !== undefined ? u.avg_mastery_percent : existing?.avgMasteryPercent ?? null,
+        weakestTopic: u.weakest_topic || existing?.weakestTopic || 'No evidence yet'
+      });
+    }
+    return Array.from(byId.values()).map((stu) => {
       if (stu.id === 'STU_A01' && liveAttempt) {
         const answeredCount = Object.keys(liveAttempt.answers || {}).length;
         const status = liveAttempt.submitted
@@ -73,8 +114,8 @@
         };
       }
       return stu;
-    })
-  );
+    });
+  });
 
   // Activity Monitor Filters
   let actBatchFilter = $state('All'); // 'All' | 'Batch A' | 'Batch B'
@@ -165,7 +206,7 @@
     showFormPass = true;
   }
 
-  function handleCreateAccount(e) {
+  async function handleCreateAccount(e) {
     e.preventDefault();
     formError = '';
     formSuccess = '';
@@ -182,10 +223,28 @@
       return;
     }
 
+    try {
+      await apiClient.post('/admin/accounts', {
+        name: res.account.name,
+        role: res.account.role,
+        batch: res.account.batch,
+        subject: res.account.subject,
+        login_id: res.account.loginId,
+        password: res.account.password
+      });
+    } catch {
+      // Local store fallback already saved if backend offline
+    }
+
     usersStore.update((list) => [
       {
         id: res.account.id,
+        student_id: res.account.role === 'student' ? res.account.id : undefined,
         name: res.account.name,
+        full_name: res.account.name,
+        loginId: res.account.loginId,
+        login_id: res.account.loginId,
+        password: res.account.password,
         role: res.account.role.toUpperCase(),
         batch: res.account.batch,
         classLevel: 'Class 10',
@@ -211,6 +270,7 @@
 
   // Vault row states
   let visiblePasswords = $state({});
+  let showAllPasswords = $state(true);
   let copiedId = $state(null);
   let editingUserId = $state(null);
   let editLoginId = $state('');
@@ -238,13 +298,28 @@
     editError = '';
   }
 
-  function saveEdit(u) {
+  async function saveEdit(u) {
     editError = '';
     const res = updateCredentials(u.id, editLoginId, editPassword);
     if (!res.ok) {
       editError = res.error;
       return;
     }
+    try {
+      await apiClient.patch(`/admin/accounts/${u.id}/credentials`, {
+        login_id: editLoginId.trim(),
+        password: editPassword
+      });
+    } catch {
+      // Local credentialsStore already updated if backend offline
+    }
+    usersStore.update((list) =>
+      list.map((item) =>
+        item.id === u.id
+          ? { ...item, loginId: editLoginId.trim(), login_id: editLoginId.trim(), password: editPassword }
+          : item
+      )
+    );
     pushAudit(`Updated Login ID / Password for ${u.name} (ID: ${editLoginId}).`);
     editingUserId = null;
   }
@@ -554,8 +629,15 @@
                     {s.avgMasteryPercent !== null ? `${s.avgMasteryPercent}%` : 'No evidence yet'}
                   </td>
                   <td class="py-2.5 px-3 text-slate-600">{s.weakestTopic}</td>
-                  <td class="py-2.5 px-3 text-right font-semibold text-indigo-600 whitespace-nowrap">
-                    Open Student View &rarr;
+                  <td class="py-2.5 px-3 text-right font-semibold whitespace-nowrap space-x-2">
+                    <button
+                      type="button"
+                      onclick={(e) => { e.stopPropagation(); openEvaluateForStudent(s); }}
+                      class="text-purple-700 hover:underline cursor-pointer"
+                    >
+                      Evaluate
+                    </button>
+                    <span class="text-indigo-600">Open Student View &rarr;</span>
                   </td>
                 </tr>
               {/each}
@@ -749,6 +831,14 @@
             </button>
           </div>
 
+          <button
+            type="button"
+            onclick={() => (showAllPasswords = !showAllPasswords)}
+            class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+          >
+            {showAllPasswords ? 'Hide Passwords' : 'Show Passwords'}
+          </button>
+
           <select bind:value={batchFilter} class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
             <option value="All">All Batches</option>
             <option value="Batch A">Batch A</option>
@@ -816,7 +906,7 @@
                   {:else}
                     <div class="flex items-center gap-1.5">
                       <span class="font-mono text-slate-700">
-                        {visiblePasswords[u.id] ? u.password : '••••••••'}
+                        {showAllPasswords || visiblePasswords[u.id] ? u.password : '••••••••'}
                       </span>
                       <button type="button" onclick={(e) => { e.stopPropagation(); toggleShowPassword(u.id); }} class="text-slate-400 hover:text-slate-700 cursor-pointer" title="Show/Hide Password">
                         {#if visiblePasswords[u.id]}<EyeOff class="w-3.5 h-3.5" />{:else}<Eye class="w-3.5 h-3.5" />{/if}
@@ -866,7 +956,7 @@
                         onclick={(e) => { e.stopPropagation(); jumpToUserDashboard(u); }}
                         class="px-2.5 py-1 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold cursor-pointer"
                       >
-                        Open View
+                        {u.role === 'student' ? 'Jump to Student' : 'Open View'}
                       </button>
                       <button
                         type="button"

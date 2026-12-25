@@ -186,18 +186,20 @@ export function validatePaperAgainstBlueprint(selectedQuestions, blueprint) {
     errors.push(`Total marks must equal ${blueprint.totalMarks} (currently ${totalMarks}).`);
   }
 
-  const mcq1Count = questions.filter((q) => q.type === 'MCQ' && q.marks === 1).length;
-  const short2Count = questions.filter((q) => q.type === 'SHORT' && q.marks === 2).length;
-  const long4Count = questions.filter((q) => q.type === 'LONG' && q.marks === 4).length;
+  const mcqCount = questions.filter((q) => q.type === 'MCQ').length;
+  const shortCount = questions.filter((q) => q.type === 'SHORT').length;
+  const longCount = questions.filter((q) => q.type === 'LONG').length;
 
-  if (mcq1Count !== blueprint.requiredCounts.MCQ_1) {
-    errors.push(`Requires ${blueprint.requiredCounts.MCQ_1} × 1-mark MCQ questions (selected ${mcq1Count}).`);
-  }
-  if (short2Count !== blueprint.requiredCounts.SHORT_2) {
-    errors.push(`Requires ${blueprint.requiredCounts.SHORT_2} × 2-mark Short Answer questions (selected ${short2Count}).`);
-  }
-  if (long4Count !== blueprint.requiredCounts.LONG_4) {
-    errors.push(`Requires ${blueprint.requiredCounts.LONG_4} × 4-mark Long Answer questions (selected ${long4Count}).`);
+  const warnings = [];
+  if (blueprint.requiredCounts) {
+    const reqM = blueprint.requiredCounts.MCQ_1 ?? 0;
+    const reqS = blueprint.requiredCounts.SHORT_2 ?? 0;
+    const reqL = blueprint.requiredCounts.LONG_4 ?? 0;
+    if (mcqCount !== reqM || shortCount !== reqS || longCount !== reqL) {
+      const msg = `Section counts differ from default (${mcqCount}/${reqM} MCQ, ${shortCount}/${reqS} SHORT, ${longCount}/${reqL} LONG).`;
+      if (totalMarks === blueprint.totalMarks) warnings.push(msg);
+      else errors.push(msg);
+    }
   }
 
   const unapproved = questions.filter((q) => q.status !== 'APPROVED');
@@ -225,14 +227,267 @@ export function validatePaperAgainstBlueprint(selectedQuestions, blueprint) {
     totalMarks,
     corePercent,
     algebraPercent: corePercent,
-    errors
+    errors,
+    warnings
   };
 }
 
 
-export async function fetchEvaluations(params = {}) {
-  const res = await apiClient.get('/teacher/evaluations', { params });
+export async function loginApi(loginId, password) {
+  const res = await apiClient.post('/auth/login', {
+    login_id: (loginId || '').trim(),
+    password: password ?? ''
+  });
   return res.data;
+}
+
+export async function getTeacherStudents() {
+  const res = await apiClient.get('/teacher/students');
+  return res.data;
+}
+
+export async function updateTeacherQuestion(questionId, patch) {
+  const res = await apiClient.patch(`/teacher/questions/${questionId}`, patch);
+  return res.data;
+}
+
+export const SUBMITTED_EVALUATIONS_KEY = 'marksense_submitted_evaluations';
+
+function readSubmittedEvaluationsLocal() {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(SUBMITTED_EVALUATIONS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function writeSubmittedEvaluationsLocal(list) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SUBMITTED_EVALUATIONS_KEY, JSON.stringify(list));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getSubmittedEvaluationsLocal() {
+  return readSubmittedEvaluationsLocal();
+}
+
+export function saveSubmittedEvaluationLocal(submission) {
+  if (!submission) return;
+  const current = readSubmittedEvaluationsLocal();
+  const idx = current.findIndex(
+    (s) =>
+      (submission.attempt_id && s.attempt_id === submission.attempt_id) ||
+      (s.student_id === submission.student_id && s.paper_id === submission.paper_id)
+  );
+  if (idx >= 0) {
+    current[idx] = { ...current[idx], ...submission };
+  } else {
+    current.unshift(submission);
+  }
+  writeSubmittedEvaluationsLocal(current);
+}
+
+function buildModelSolutionString(q) {
+  const scheme = Array.isArray(q?.marking_scheme) ? q.marking_scheme : [];
+  const lines = scheme.map((s, idx) =>
+    typeof s === 'string'
+      ? `Step ${idx + 1}: ${s}`
+      : `Step ${idx + 1}: ${s.step || s.criterion || ''}${s.marks !== undefined ? ` (${s.marks}m)` : ''}`
+  );
+  const ans = q?.correct_answer || q?.answer_key || '';
+  if (ans) lines.push(`Final Answer: ${ans}`);
+  return lines.join('\n');
+}
+
+function buildFallbackSuggestionClient(q, awarded, maxM) {
+  const qType = String(q?.type || q?.question_type || 'SHORT').toUpperCase();
+  if (qType === 'MCQ') return '';
+  if (awarded !== null && awarded !== undefined && maxM > 0 && awarded >= maxM) {
+    return `Well-structured CBSE board answer (${awarded}/${maxM}). Keep stating the formula first, showing intermediate steps, and boxing the final answer with units.`;
+  }
+  const ans = q?.correct_answer || q?.answer_key || '';
+  const promptLow = String(q?.prompt || q?.question_text || '').toLowerCase();
+  if (promptLow.includes('lcm') || promptLow.includes('hcf')) {
+    return `Write the formula LCM(a, b) = (a × b) / HCF(a, b) first, substitute the given values, and box the final answer${ans ? ` (${ans})` : ''} for full ${maxM} marks.`;
+  }
+  return `Start by writing the formula/theorem clearly, show intermediate calculation steps without skipping signs, and box the final answer${ans ? ` (${ans})` : ''} with proper SI units for full ${maxM} marks.`;
+}
+
+export function finalizeSubmittedEvaluationLocal(submissionOrMeta, updatesMap = {}) {
+  if (!submissionOrMeta) return;
+  const current = readSubmittedEvaluationsLocal();
+  const idx = current.findIndex(
+    (s) =>
+      (submissionOrMeta.attempt_id && s.attempt_id === submissionOrMeta.attempt_id) ||
+      (s.student_id === submissionOrMeta.student_id && s.paper_id === submissionOrMeta.paper_id)
+  );
+  const nextQuestions = (submissionOrMeta.questions || (idx >= 0 ? current[idx].questions : []) || []).map((q) => {
+    const upd = updatesMap[q.question_id];
+    const maxM = Number(q.max_marks || 1);
+    const awarded = upd ? upd.awarded_marks : q.awarded_marks;
+    const correctAns = q.correct_answer || q.answer_key || '';
+    const modelSol = q.model_solution || buildModelSolutionString({ ...q, correct_answer: correctAns });
+    const stepFb =
+      (upd?.teacher_feedback ?? q.teacher_feedback ?? '').trim() ||
+      (q.step_feedback || q.ai_feedback || '');
+    const suggestion =
+      q.improvement_suggestion ||
+      buildFallbackSuggestionClient({ ...q, correct_answer: correctAns }, awarded, maxM);
+    return {
+      ...q,
+      correct_answer: correctAns,
+      model_solution: modelSol,
+      awarded_marks: awarded,
+      max_marks: maxM,
+      is_correct: awarded !== null && awarded !== undefined && awarded >= maxM && maxM > 0,
+      step_feedback: stepFb,
+      teacher_feedback: upd?.teacher_feedback ?? q.teacher_feedback ?? '',
+      improvement_suggestion: suggestion
+    };
+  });
+  const totalAwarded = Math.round(nextQuestions.reduce((acc, q) => acc + (Number(q.awarded_marks) || 0), 0) * 2) / 2;
+  const nextRecord = {
+    ...(idx >= 0 ? current[idx] : {}),
+    ...submissionOrMeta,
+    status: 'FINALIZED',
+    eval_status: 'FINALIZED',
+    total_awarded: totalAwarded,
+    questions: nextQuestions
+  };
+  if (idx >= 0) current[idx] = nextRecord;
+  else current.unshift(nextRecord);
+  writeSubmittedEvaluationsLocal(current);
+}
+
+function normalizeLocalResultPayload(sub) {
+  if (!sub) return null;
+  const qs = (sub.questions || []).map((q) => {
+    const maxM = Number(q.max_marks || 1);
+    const awarded = q.awarded_marks !== undefined && q.awarded_marks !== null ? Number(q.awarded_marks) : null;
+    const correctAns = q.correct_answer || q.answer_key || '';
+    const modelSol = q.model_solution || buildModelSolutionString({ ...q, correct_answer: correctAns });
+    return {
+      question_id: q.question_id,
+      question_text: q.question_text || q.prompt || '',
+      subject: sub.subject || 'Mathematics',
+      topic: q.topic || '',
+      question_type: q.question_type || q.type || 'SHORT',
+      student_answer: q.student_answer ?? q.written_answer ?? q.selected_option ?? '',
+      correct_answer: correctAns,
+      model_solution: modelSol,
+      marking_scheme: Array.isArray(q.marking_scheme) ? q.marking_scheme : [],
+      awarded_marks: awarded,
+      max_marks: maxM,
+      is_correct: awarded !== null && awarded >= maxM && maxM > 0,
+      step_feedback: q.step_feedback || q.teacher_feedback || q.ai_feedback || '',
+      improvement_suggestion:
+        q.improvement_suggestion ||
+        buildFallbackSuggestionClient({ ...q, correct_answer: correctAns }, awarded, maxM)
+    };
+  });
+  return {
+    attempt_id: sub.attempt_id,
+    paper_id: sub.paper_id,
+    paper_title: sub.paper_title || sub.paper_id,
+    subject: sub.subject || 'Mathematics',
+    status: sub.status || 'SUBMITTED',
+    eval_status: sub.eval_status || 'PENDING',
+    released: String(sub.eval_status || sub.status || '').toUpperCase().includes('FINAL'),
+    submitted_at: sub.submitted_at || null,
+    total_awarded: Number(sub.total_awarded || 0),
+    total_possible: Number(sub.total_possible || sub.total_marks || 0),
+    questions: qs
+  };
+}
+
+export async function getStudentAssessmentResult(paperId, studentId = null) {
+  try {
+    const res = await apiClient.get(`/student/assessments/${paperId}/result`);
+    return res.data;
+  } catch {
+    const localSubs = readSubmittedEvaluationsLocal();
+    const match = localSubs.find(
+      (s) => s.paper_id === paperId && (!studentId || s.student_id === studentId)
+    );
+    return match ? normalizeLocalResultPayload(match) : null;
+  }
+}
+
+export async function getStudentAttemptResult(attemptId, studentId = null) {
+  try {
+    const res = await apiClient.get(`/student/attempts/${attemptId}`);
+    return res.data;
+  } catch {
+    const localSubs = readSubmittedEvaluationsLocal();
+    const match = localSubs.find(
+      (s) => s.attempt_id === attemptId && (!studentId || s.student_id === studentId)
+    );
+    return match ? normalizeLocalResultPayload(match) : null;
+  }
+}
+
+function mergeRemoteAndLocalEvaluations(remoteList, localList) {
+  const byKey = new Map();
+  const keyFor = (s) => s?.attempt_id || `${s?.student_id || ''}::${s?.paper_id || ''}`;
+  const studentPaperKey = (s) => (s?.student_id && s?.paper_id ? `${s.student_id}::${s.paper_id}` : '');
+  const spToKey = new Map();
+
+  for (const item of localList || []) {
+    if (!item) continue;
+    const k = keyFor(item);
+    byKey.set(k, item);
+    const sp = studentPaperKey(item);
+    if (sp) spToKey.set(sp, k);
+  }
+
+  for (const item of remoteList || []) {
+    if (!item) continue;
+    const sp = studentPaperKey(item);
+    const existingKey = byKey.has(keyFor(item)) ? keyFor(item) : sp ? spToKey.get(sp) : null;
+    if (existingKey && existingKey !== keyFor(item)) {
+      byKey.delete(existingKey);
+    }
+    const k = keyFor(item);
+    byKey.set(k, item);
+    if (sp) spToKey.set(sp, k);
+  }
+
+  return Array.from(byKey.values());
+}
+
+export async function getTeacherEvaluations(params = {}) {
+  const localSubs = readSubmittedEvaluationsLocal();
+  try {
+    const res = await apiClient.get('/teacher/evaluations', { params });
+    const remote = Array.isArray(res.data) ? res.data : [];
+    const merged = mergeRemoteAndLocalEvaluations(remote, localSubs);
+    return merged.filter((s) => {
+      if (params.batch && params.batch !== 'All' && s.batch !== params.batch) return false;
+      if (params.paper_id && params.paper_id !== 'All' && s.paper_id !== params.paper_id) return false;
+      if (params.student_id && s.student_id !== params.student_id) return false;
+      if (params.status && params.status !== 'All') {
+        const st = String(s.status || '').toUpperCase();
+        const ev = String(s.eval_status || '').toUpperCase();
+        if (st !== params.status && ev !== params.status) return false;
+      }
+      return true;
+    });
+  } catch {
+    return localSubs;
+  }
+}
+
+export async function fetchEvaluations(params = {}) {
+  return getTeacherEvaluations(params);
 }
 
 export async function runAiEvaluateSheet(attemptId, questionId = null) {
@@ -316,4 +571,54 @@ export async function aiEvaluateSubmission(attemptId, questionId = null) {
 export async function getStudentAssessments() {
   const res = await apiClient.get('/student/assessments');
   return res.data;
+}
+
+
+export async function startStudentAssessment(paperId) {
+  const res = await apiClient.post(`/student/assessments/${paperId}/start`);
+  return res.data;
+}
+
+export async function saveStudentAnswer(attemptId, payload) {
+  const res = await apiClient.post(`/student/attempts/${attemptId}/answers`, payload);
+  return res.data;
+}
+
+export async function submitStudentAttempt(attemptId, payload = null) {
+  const res = await apiClient.post(`/student/attempts/${attemptId}/submit`, payload || {});
+  return res.data;
+}
+
+export async function submitStudentAssessmentByPaper(paperId, payload = null) {
+  const res = await apiClient.post(`/student/assessments/${paperId}/submit`, payload || {});
+  return res.data;
+}
+
+
+export async function getTeacherPapers() {
+  const res = await apiClient.get('/teacher/papers');
+  return res.data;
+}
+
+export function getLocalStudentAttempt(studentId, paperId) {
+  if (typeof window === 'undefined' || !studentId || !paperId) return null;
+  try {
+    const raw = window.localStorage.getItem(`marksense_attempt_${studentId}_${paperId}`);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveLocalStudentAttempt(studentId, paperId, state) {
+  if (typeof window === 'undefined' || !studentId || !paperId) return;
+  try {
+    window.localStorage.setItem(
+      `marksense_attempt_${studentId}_${paperId}`,
+      JSON.stringify(state)
+    );
+  } catch {
+    // ignore
+  }
 }

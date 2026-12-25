@@ -3,7 +3,13 @@ import os
 import time
 from typing import Any, Dict, List, Optional
 
-from app.ai_evaluator import confidence_label, evaluate_question_rubric, round_half
+from app.ai_evaluator import (
+    build_improvement_suggestion,
+    confidence_label,
+    evaluate_question_rubric,
+    is_gibberish_answer,
+    round_half,
+)
 
 PLACEHOLDER_KEY = "your_gemini_api_key_here"
 
@@ -49,13 +55,29 @@ def _generate_json(contents: Any) -> Optional[Any]:
     return json.loads(text)
 
 
-def _normalize_marks_and_type(raw_type: str) -> tuple[str, int]:
+def _normalize_marks_and_type(raw_type: str, explicit_marks: Optional[int] = None) -> tuple[str, int]:
     t = str(raw_type or "SHORT").upper()
-    if "MCQ" in t or t == "1-MARK":
-        return "MCQ", 1
-    if "LONG" in t or "4-MARK" in t or "5-MARK" in t:
-        return "LONG", 4
-    return "SHORT", 2
+    if "MCQ" in t:
+        norm_t, default_m = "MCQ", 1
+    elif "10-MARK" in t:
+        norm_t, default_m = "LONG", 10
+    elif "5-MARK" in t:
+        norm_t, default_m = "LONG", 5
+    elif "LONG" in t or "4-MARK" in t:
+        norm_t, default_m = "LONG", 4
+    elif "3-MARK" in t:
+        norm_t, default_m = "SHORT", 3
+    elif "1-MARK" in t:
+        norm_t, default_m = "SHORT", 1
+    else:
+        norm_t, default_m = "SHORT", 2
+
+    if explicit_marks is not None:
+        m = max(1, min(20, int(explicit_marks)))
+        if m >= 4 and norm_t != "MCQ":
+            norm_t = "LONG"
+        return norm_t, m
+    return norm_t, default_m
 
 
 def _ensure_marking_scheme_sum(scheme: Any, marks: float) -> List[Dict[str, Any]]:
@@ -190,15 +212,22 @@ def generate_questions_with_gemini(
     count: int = 3,
     difficulty: str = "Medium",
     question_types: Optional[List[str]] = None,
+    marks: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     types_list = question_types or ["SHORT"]
+    explicit_marks = max(1, min(20, int(marks))) if marks is not None else None
+    marks_guidance = (
+        f"Each generated question MUST carry EXACTLY {explicit_marks} marks, with depth, sub-parts, "
+        f"and step-by-step marking_scheme matching a {explicit_marks}-mark CBSE board question."
+        if explicit_marks is not None
+        else "Match question depth and marking_scheme steps precisely to each question's marks (1, 2, 3, 4, 5, or 10 marks)."
+    )
     prompt = (
         f"Generate {count} CBSE Class 10 {subject} questions for Chapter '{chapter}', Topic '{topic}', "
         f"Difficulty '{difficulty}', Question Types {types_list}. "
-        "STRICT RULES: MCQ must be 1 mark with 4 options ['(A) ...', '(B) ...', '(C) ...', '(D) ...']; "
-        "SHORT must be 2 marks; LONG must be 4 marks (never 5 marks). "
+        f"RULES: MCQ must have 4 options ['(A) ...', '(B) ...', '(C) ...', '(D) ...']. {marks_guidance} "
         "Return ONLY a JSON array of objects with keys: "
-        "subject, chapter, topic, type ('MCQ'|'SHORT'|'LONG'), marks (1|2|4), difficulty, "
+        "subject, chapter, topic, type ('MCQ'|'SHORT'|'LONG'), marks (int 1-20), difficulty, "
         "prompt, options (list of 4 strings or null), answer_key, explanation, "
         "marking_scheme (list of {'step': str, 'marks': float} summing exactly to marks in 0.5 or 1.0 steps)."
     )
@@ -209,7 +238,8 @@ def generate_questions_with_gemini(
             if isinstance(parsed, list) and len(parsed) > 0:
                 cleaned = []
                 for idx, item in enumerate(parsed[:count]):
-                    norm_type, norm_marks = _normalize_marks_and_type(item.get("type") or types_list[idx % len(types_list)])
+                    req_m = explicit_marks if explicit_marks is not None else (int(item["marks"]) if item.get("marks") else None)
+                    norm_type, norm_marks = _normalize_marks_and_type(item.get("type") or types_list[idx % len(types_list)], req_m)
                     opts = item.get("options") if norm_type == "MCQ" else None
                     if norm_type == "MCQ" and (not isinstance(opts, list) or len(opts) != 4):
                         opts = ["(A) Option A", "(B) Option B", "(C) Option C", "(D) Option D"]
@@ -239,7 +269,7 @@ def generate_questions_with_gemini(
     out = []
     for idx in range(count):
         req_t = types_list[idx % len(types_list)]
-        norm_type, norm_marks = _normalize_marks_and_type(req_t)
+        norm_type, norm_marks = _normalize_marks_and_type(req_t, explicit_marks)
         uid = f"AIQ-{int(time.time() * 1000) % 100000}-{idx + 1}"
         if norm_type == "MCQ":
             prompt_txt = (
@@ -251,13 +281,13 @@ def generate_questions_with_gemini(
             ans = opts[0]
         elif norm_type == "LONG":
             prompt_txt = (
-                f"Derive and apply the key principles of {topic} ({chapter}) with a complete labelled numerical/case example."
+                f"({norm_marks}-mark extended CBSE question) Derive and apply the key principles of {topic} ({chapter}) with a complete labelled numerical/case example and conclusion."
             )
             opts = None
-            ans = f"Step-by-step derivation and final solved result with SI units for {topic}."
+            ans = f"Step-by-step derivation and final solved result with SI units for {topic} ({norm_marks}m)."
         else:
             prompt_txt = (
-                f"Solve a standard CBSE 2-mark problem on {topic} ({chapter}) showing formula and substitution."
+                f"Solve a standard CBSE {norm_marks}-mark problem on {topic} ({chapter}) showing formula and substitution."
             )
             opts = None
             ans = f"Formula applied and solved cleanly for {topic}."
@@ -291,7 +321,9 @@ def generate_smart_paper_with_gemini(
     req_4m: int = 2,
     core_weight_percent: int = 40,
     focus_chapters: Optional[List[str]] = None,
+    long_marks: int = 4,
 ) -> Dict[str, Any]:
+    eff_long_marks = max(1, min(20, int(long_marks or 4)))
     chapters = focus_chapters or (
         ["Quadratic Equations", "Arithmetic Progressions", "Triangles", "Coordinate Geometry"]
         if subject == "Mathematics"
@@ -301,9 +333,9 @@ def generate_smart_paper_with_gemini(
     prompt = (
         f"Generate a CBSE Class 10 {subject} question paper worth {total_marks} marks "
         f"with EXACTLY {req_1m} 1-mark MCQs (4 options each), {req_2m} 2-mark SHORT questions, "
-        f"and {req_4m} 4-mark LONG questions. Target ~{core_weight_percent}% marks from core chapters: {chapters}. "
+        f"and {req_4m} {eff_long_marks}-mark LONG questions. Target ~{core_weight_percent}% marks from core chapters: {chapters}. "
         'Return ONLY JSON: {"title": str, "subject": str, "total_marks": int, "questions": '
-        '[{"id": str, "type": "MCQ"|"SHORT"|"LONG", "section": str, "marks": 1|2|4, "chapter": str, '
+        '[{"id": str, "type": "MCQ"|"SHORT"|"LONG", "section": str, "marks": int, "chapter": str, '
         '"topic": str, "difficulty": "Easy"|"Medium"|"Hard", "prompt": str, "options": [str]|null, '
         '"answer_key": str, "explanation": str, "marking_scheme": [{"step": str, "marks": float}]}]}.'
     )
@@ -314,7 +346,10 @@ def generate_smart_paper_with_gemini(
             if isinstance(parsed, dict) and isinstance(parsed.get("questions"), list) and len(parsed["questions"]) > 0:
                 norm_qs = []
                 for idx, q in enumerate(parsed["questions"], start=1):
-                    nt, nm = _normalize_marks_and_type(q.get("type"))
+                    nt_raw = str(q.get("type") or "SHORT").upper()
+                    default_m = 1 if "MCQ" in nt_raw else (eff_long_marks if "LONG" in nt_raw else 2)
+                    req_m = int(q["marks"]) if q.get("marks") else default_m
+                    nt, nm = _normalize_marks_and_type(nt_raw, req_m)
                     sec = "Section A (MCQ)" if nt == "MCQ" else ("Section C (Long Answer)" if nt == "LONG" else "Section B (Short Answer)")
                     norm_qs.append(
                         {
@@ -346,7 +381,7 @@ def generate_smart_paper_with_gemini(
     questions = []
     for i in range(req_1m):
         ch = chapters[i % len(chapters)]
-        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Easy" if i % 2 == 0 else "Medium", ["MCQ"])[0]
+        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Easy" if i % 2 == 0 else "Medium", ["MCQ"], 1)[0]
         questions.append(
             {
                 "id": f"SP-MCQ-{i + 1}",
@@ -365,7 +400,7 @@ def generate_smart_paper_with_gemini(
         )
     for i in range(req_2m):
         ch = chapters[(i + 1) % len(chapters)]
-        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Medium", ["SHORT"])[0]
+        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Medium", ["SHORT"], 2)[0]
         questions.append(
             {
                 "id": f"SP-SA-{i + 1}",
@@ -384,13 +419,13 @@ def generate_smart_paper_with_gemini(
         )
     for i in range(req_4m):
         ch = chapters[(i + 2) % len(chapters)]
-        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Hard", ["LONG"])[0]
+        q_item = generate_questions_with_gemini(subject, ch, ch, 1, "Hard", ["LONG"], eff_long_marks)[0]
         questions.append(
             {
                 "id": f"SP-LA-{i + 1}",
                 "type": "LONG",
                 "section": "Section C (Long Answer)",
-                "marks": 4,
+                "marks": eff_long_marks,
                 "chapter": ch,
                 "topic": ch,
                 "difficulty": "Hard",
@@ -418,16 +453,25 @@ def evaluate_submission_with_gemini(question: Dict[str, Any], student_answer: st
     Falls back to deterministic rubric evaluation when offline or unconfigured.
     """
     max_marks = round_half(float(question.get("marks") or 1.0))
+    q_type = str(question.get("type") or "SHORT").upper()
+
+    # Enforce strict 0 marks for empty or gibberish written answers before hitting Gemini
+    if q_type != "MCQ" and is_gibberish_answer(student_answer, question):
+        return evaluate_question_rubric(question, student_answer)
 
     if is_gemini_configured():
         try:
             prompt = (
                 "You are a strict CBSE Class 10 examiner. Evaluate the student's answer step-by-step "
                 "against the answer_key and marking_scheme. Award partial credit strictly in 0.5-mark increments "
-                f"(0.0, 0.5, 1.0, ..., {max_marks}). Never finalize marks; return draft evaluation JSON ONLY with keys: "
+                f"(0.0, 0.5, 1.0, ..., {max_marks}). "
+                "If the answer is empty, random letters, or non-mathematical/non-scientific gibberish (e.g. 'hvkhbkj'), "
+                "STRICTLY assign 0.0 marks with ai_feedback='No valid working or concept shown' — never give 0.5 step credit. "
+                "Never finalize marks; return draft evaluation JSON ONLY with keys: "
                 '{"ai_suggested_marks": float, "ai_confidence": int (0-100), '
                 '"ai_step_breakdown": [{"step_label": str, "max_step_marks": float, "awarded_step_marks": float, "earned": bool, "note": str}], '
-                '"ai_feedback": str}. '
+                '"ai_feedback": str, '
+                '"improvement_suggestion": str (concise CBSE board-exam advice on missing formulas, steps, units, and final presentation for SHORT/LONG questions)}. '
                 f"Input: {json.dumps({'prompt': question.get('prompt'), 'type': question.get('type'), 'max_marks': max_marks, 'answer_key': question.get('answer_key'), 'marking_scheme': question.get('marking_scheme'), 'student_answer': student_answer})}"
             )
             parsed = _generate_json(prompt)
@@ -435,6 +479,7 @@ def evaluate_submission_with_gemini(question: Dict[str, Any], student_answer: st
                 suggested = max(0.0, min(max_marks, round_half(float(parsed["ai_suggested_marks"]))))
                 conf = max(0, min(100, int(parsed.get("ai_confidence", 80))))
                 breakdown = parsed.get("ai_step_breakdown") or []
+                missing_steps = []
                 for step in breakdown:
                     step["max_step_marks"] = round_half(float(step.get("max_step_marks", 0.5)))
                     step["awarded_step_marks"] = max(
@@ -442,12 +487,18 @@ def evaluate_submission_with_gemini(question: Dict[str, Any], student_answer: st
                         min(step["max_step_marks"], round_half(float(step.get("awarded_step_marks", 0.0)))),
                     )
                     step["earned"] = bool(step.get("earned", step["awarded_step_marks"] >= step["max_step_marks"]))
+                    if not step["earned"]:
+                        missing_steps.append(str(step.get("step_label") or ""))
+                suggestion = str(parsed.get("improvement_suggestion") or "").strip()
+                if q_type != "MCQ" and not suggestion:
+                    suggestion = build_improvement_suggestion(question, suggested, max_marks, missing_steps)
                 return {
                     "ai_suggested_marks": suggested,
                     "ai_confidence": conf,
                     "ai_confidence_label": confidence_label(conf),
                     "ai_step_breakdown": breakdown,
                     "ai_feedback": str(parsed.get("ai_feedback") or ""),
+                    "improvement_suggestion": suggestion,
                 }
         except Exception:
             pass

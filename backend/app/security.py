@@ -16,8 +16,10 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(plain_password: str, password_hash: str) -> bool:
+    if not plain_password or not password_hash:
+        return False
     try:
-        return bcrypt.checkpw(plain_password.encode("utf-8"), password_hash.encode("utf-8"))
+        return bcrypt.checkpw(str(plain_password).encode("utf-8"), str(password_hash).encode("utf-8"))
     except Exception:
         return False
 
@@ -91,18 +93,18 @@ def get_optional_current_user(
 
 
 def require_admin(user: User = Depends(get_current_user)) -> User:
-    if user.role != "admin":
+    if (user.role or "").lower() != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     return user
 
 
 def require_teacher(user: User = Depends(get_current_user)) -> User:
-    if user.role != "teacher":
+    if (user.role or "").lower() != "teacher":
         raise HTTPException(status_code=403, detail="Teacher access required")
     return user
 
 
 def require_student(user: User = Depends(get_current_user)) -> User:
-    if user.role != "student":
+    if (user.role or "").lower() != "student":
         raise HTTPException(status_code=403, detail="Student access required")
     return user

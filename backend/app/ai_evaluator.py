@@ -78,6 +78,165 @@ def _extract_keywords(text: str) -> List[str]:
     return [t for t in tokens if len(t) >= 2 and t not in stop]
 
 
+NON_ANSWER_PHRASES = {
+    "na", "n/a", "none", "nil", "null", "idk", "dont know", "don't know",
+    "no idea", "nothing", "pass", "skip", "blank", "asdf", "qwerty", "test",
+}
+
+
+def is_gibberish_answer(student_answer: str, question: Optional[Dict[str, Any]] = None) -> bool:
+    """Detect empty, placeholder, or random gibberish written answers that deserve 0 marks."""
+    text = (student_answer or "").strip()
+    if not text:
+        return True
+
+    low = text.lower()
+    if low in NON_ANSWER_PHRASES:
+        return True
+
+    # Must contain at least one letter or digit
+    if not re.search(r"[a-zA-Z0-9]", text):
+        return True
+
+    # Mathematical expressions, equations, or numeric calculations are valid attempts
+    if re.search(r"\d", text) or re.search(r"=|->|=>|\+|\*|\^|²|³|√|Ω", text):
+        return False
+
+    q_meta = question or {}
+    domain_text = f"{q_meta.get('prompt', '')} {q_meta.get('answer_key', '')} {q_meta.get('topic', '')}"
+    domain_words = set(_extract_keywords(domain_text))
+    tokens = [t for t in re.findall(r"[a-zA-Z]+", low) if len(t) >= 2]
+    if not tokens:
+        return True
+
+    # Direct domain term match (e.g. "bpt", "redox", "ohm", "cartilage") is valid
+    if any(t in domain_words for t in tokens):
+        return False
+
+    known_sci_math = {
+        "ohm", "law", "volt", "amp", "watt", "joule", "acid", "base", "salt", "ph",
+        "redox", "heat", "mass", "force", "lens", "mirror", "root", "roots", "zero",
+        "zeroes", "factor", "ratio", "area", "angle", "sin", "cos", "tan", "sec",
+        "cot", "lcm", "hcf", "sum", "term", "ap", "bpt", "thales", "iron", "water",
+        "copper", "hydrogen", "oxygen", "blood", "heart", "xylem", "phloem", "nephron",
+        "series", "parallel", "current", "voltage", "circuit", "concave", "convex",
+        "real", "virtual", "inverted", "erect", "equal", "similar", "triangle",
+        "equation", "formula", "step", "answer", "because", "therefore", "since",
+    }
+    if any(t in known_sci_math for t in tokens):
+        return False
+
+    def _looks_like_real_word(w: str) -> bool:
+        if len(w) < 2:
+            return False
+        if not re.search(r"[aeiouy]", w):
+            return False
+        # Repeated single character runs like "aaaa" or "zzz"
+        if re.search(r"(.)\1{2,}", w):
+            return False
+        # Long consonant clusters like "hvkhbkj" / "vkhbk"
+        if re.search(r"[bcdfghjklmnpqrstvwxz]{4,}", w):
+            return False
+        # Very low vowel ratio in longer tokens (keyboard mash)
+        vowels = sum(1 for ch in w if ch in "aeiouy")
+        if len(w) >= 6 and (vowels / len(w)) < 0.2:
+            return False
+        return True
+
+    meaningful_words = [t for t in tokens if _looks_like_real_word(t)]
+    if len(meaningful_words) < 2:
+        return True
+
+    # Reject if most tokens look like random strings
+    if (len(meaningful_words) / max(1, len(tokens))) < 0.5:
+        return True
+
+    return False
+
+
+def format_model_solution(question: Dict[str, Any]) -> str:
+    """Build a readable CBSE step-by-step solution string from marking_scheme and answer_key."""
+    max_marks = round_half(float(question.get("marks") or 1.0))
+    steps = _normalize_scheme_steps(question.get("marking_scheme"), max_marks)
+    answer_key = str(question.get("answer_key") or "").strip()
+    lines = [f"Step {i}: {s['label']} ({s['marks']:g}m)" for i, s in enumerate(steps, start=1)]
+    if answer_key:
+        lines.append(f"Final Answer: {answer_key}")
+    return "\n".join(lines)
+
+
+def build_improvement_suggestion(
+    question: Dict[str, Any],
+    awarded_marks: Optional[float] = None,
+    max_marks: Optional[float] = None,
+    missing_steps: Optional[List[str]] = None,
+) -> str:
+    """Generate concrete CBSE Class 10 board-exam improvement guidance for SHORT/LONG written answers."""
+    q_type = str(question.get("type") or "SHORT").upper()
+    if q_type == "MCQ":
+        return ""
+
+    max_m = round_half(float(max_marks if max_marks is not None else (question.get("marks") or 2.0)))
+    awarded = round_half(float(awarded_marks)) if awarded_marks is not None else 0.0
+    prompt_txt = str(question.get("prompt") or "")
+    prompt_low = prompt_txt.lower()
+    topic = str(question.get("topic") or "").strip()
+    answer_key = str(question.get("answer_key") or "").strip()
+
+    if awarded >= max_m and max_m > 0:
+        return (
+            f"Strong CBSE board response ({awarded:g}/{max_m:g}). Keep presenting the formula/theorem first, "
+            "showing clean intermediate steps, and boxing the final answer with proper SI units."
+        )
+
+    steps = _normalize_scheme_steps(question.get("marking_scheme"), max_m)
+    step_list = "; ".join(f"{s['label']} ({s['marks']:g}m)" for s in steps[:3])
+    missing_part = ""
+    if missing_steps:
+        clean_missing = [str(m).strip() for m in missing_steps if str(m).strip()]
+        if clean_missing:
+            missing_part = f"Missing/weak areas: {', '.join(dict.fromkeys(clean_missing))}. "
+
+    # Targeted guidance for common CBSE Class 10 topics
+    if "lcm" in prompt_low or "hcf" in prompt_low:
+        return (
+            f"{missing_part}Write the formula LCM(a, b) = (a × b) / HCF(a, b) or show prime factorisation first, "
+            f"substitute the given numbers clearly, and box the final answer ({answer_key or 'result'}) for full {max_m:g} marks."
+        )
+    if "factor" in topic.lower() or "quadratic" in topic.lower() or "x^2" in prompt_low or "x²" in prompt_low:
+        return (
+            f"{missing_part}Start by writing the standard form (ax² + bx + c = 0), show the middle-term split and grouping steps, "
+            f"solve each linear factor carefully (check signs!), and clearly box both roots ({answer_key}) for full {max_m:g} marks."
+        )
+    if "electricity" in topic.lower() or "ohm" in prompt_low or "resistance" in prompt_low:
+        return (
+            f"{missing_part}List the given values with SI units, write the formula (e.g., V = IR / R = V/I / H = VIt), "
+            f"show the substitution step, and state the final value with its SI unit ({answer_key}) for full {max_m:g} marks."
+        )
+    if "chemical" in topic.lower() or "balance" in prompt_low or "reaction" in topic.lower():
+        return (
+            f"{missing_part}Write the unbalanced skeleton equation first, balance atoms on both sides systematically, "
+            f"and include physical state symbols (s), (l), (g), (aq) as in ({answer_key}) for full {max_m:g} marks."
+        )
+    if "triangle" in topic.lower() or "bpt" in prompt_low or "similarity" in topic.lower():
+        return (
+            f"{missing_part}State the theorem clearly (e.g., Basic Proportionality Theorem: AD/DB = AE/EC), "
+            f"substitute all given lengths with units, and box the final result ({answer_key}) for full {max_m:g} marks."
+        )
+    if "arithmetic progression" in topic.lower() or " ap" in prompt_low:
+        return (
+            f"{missing_part}State a, d, and n first, write the formula (a_n = a + (n−1)d or S_n = n/2[2a + (n−1)d]), "
+            f"show each substitution step, and clearly state the final answer ({answer_key}) for full {max_m:g} marks."
+        )
+
+    ans_hint = f" culminating in '{answer_key}'" if answer_key else ""
+    return (
+        f"{missing_part}Structure your answer around the CBSE rubric: {step_list}. "
+        f"State the relevant formula/concept first, show intermediate working clearly, and box the final answer{ans_hint} "
+        f"to earn full {max_m:g} marks."
+    )
+
+
 def _evaluate_deterministic(question: Dict[str, Any], student_answer: str) -> Dict[str, Any]:
     q_type = str(question.get("type") or "SHORT").upper()
     max_marks = round_half(float(question.get("marks") or 1.0))
@@ -101,7 +260,10 @@ def _evaluate_deterministic(question: Dict[str, Any], student_answer: str) -> Di
             "ai_confidence": 96,
             "ai_confidence_label": "High",
             "ai_step_breakdown": breakdown,
-            "ai_feedback": "Blank submission detected. Award 0 marks.",
+            "ai_feedback": "No valid working or concept shown",
+            "improvement_suggestion": build_improvement_suggestion(
+                question, 0.0, max_marks, ["complete response missing"]
+            ),
         }
 
     # Objective MCQ exact / option-letter match
@@ -129,6 +291,30 @@ def _evaluate_deterministic(question: Dict[str, Any], student_answer: str) -> Di
                 }
             ],
             "ai_feedback": "Correct objective response." if is_match else "Incorrect MCQ option selected.",
+            "improvement_suggestion": "",
+        }
+
+    # Reject gibberish / meaningless non-academic written answers with strict 0 marks
+    if is_gibberish_answer(stu_ans, question):
+        breakdown = [
+            {
+                "step_label": s["label"],
+                "max_step_marks": s["marks"],
+                "awarded_step_marks": 0.0,
+                "earned": False,
+                "note": "No valid working or concept shown.",
+            }
+            for s in steps
+        ]
+        return {
+            "ai_suggested_marks": 0.0,
+            "ai_confidence": 95,
+            "ai_confidence_label": "High",
+            "ai_step_breakdown": breakdown,
+            "ai_feedback": "No valid working or concept shown",
+            "improvement_suggestion": build_improvement_suggestion(
+                question, 0.0, max_marks, ["valid formula/concept", "stepwise working", "final answer"]
+            ),
         }
 
     # Subjective SHORT / LONG: 0.5-mark CBSE step rubric evaluation
@@ -239,6 +425,9 @@ def _evaluate_deterministic(question: Dict[str, Any], student_answer: str) -> Di
         "ai_confidence_label": confidence_label(conf),
         "ai_step_breakdown": breakdown,
         "ai_feedback": feedback,
+        "improvement_suggestion": build_improvement_suggestion(
+            question, total_awarded, max_marks, notes_missing
+        ),
     }
 
 
@@ -253,7 +442,8 @@ def _evaluate_with_openai(question: Dict[str, Any], student_answer: str, api_key
             "Respond ONLY with valid JSON containing keys: "
             "ai_suggested_marks (number), ai_confidence (int 0-100), "
             "ai_step_breakdown (list of {step_label, max_step_marks, awarded_step_marks, earned, note}), "
-            "ai_feedback (string)."
+            "ai_feedback (string), improvement_suggestion (string for SHORT/LONG explaining missing CBSE steps, formula, and final answer tips). "
+            "If the answer is blank, random characters, or gibberish (e.g. 'hvkhbkj'), award 0 marks with ai_feedback='No valid working or concept shown'."
         )
         user_prompt = json.dumps(
             {
@@ -289,6 +479,8 @@ def _evaluate_with_openai(question: Dict[str, Any], student_answer: str, api_key
             "ai_confidence_label": confidence_label(conf),
             "ai_step_breakdown": parsed.get("ai_step_breakdown", []),
             "ai_feedback": str(parsed.get("ai_feedback", "")),
+            "improvement_suggestion": str(parsed.get("improvement_suggestion") or "").strip()
+            or build_improvement_suggestion(question, suggested, max_marks),
         }
     except Exception:
         return None

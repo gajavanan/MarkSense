@@ -1,6 +1,12 @@
 import { writable, get } from 'svelte/store';
 import { STUDENTS } from '$lib/data/seedData';
-import { auditLogStore } from '$lib/stores/centerData';
+import {
+  auditLogStore,
+  usersStore,
+  deriveDefaultPassword,
+  STUDENT_CREDENTIALS
+} from '$lib/stores/centerData';
+import { loginApi, formatApiError } from '$lib/api/client';
 
 const CREDENTIALS_KEY = 'marksense_credentials_v2';
 const SESSION_KEY = 'marksense_session_v2';
@@ -79,43 +85,71 @@ function buildSeededCredentials() {
   let batchAIdx = 0;
   let batchBIdx = 0;
 
-  const students = STUDENTS.map((s) => {
-    const { prefix4, passPrefix } = buildNamePrefixes(s.name);
-    const isBatchB = s.batch === 'Batch B';
-    const idx = isBatchB ? ++batchBIdx : ++batchAIdx;
-    const num = String(idx).padStart(2, '0');
-    const yearCode = isBatchB ? '2012' : '2011';
-
-    return {
-      id: s.id,
-      loginId: `${prefix4}${yearCode}${num}`,
-      password: `${passPrefix}${num}`,
-      name: s.name,
-      role: 'student',
-      batch: s.batch,
-      subject: 'Mathematics & Science',
-      classLevel: 'Class 10',
-      bankAccess: false,
-      active: true
-    };
-  });
+  const students = STUDENT_CREDENTIALS.length > 0
+    ? STUDENT_CREDENTIALS.map((s) => ({ ...s }))
+    : STUDENTS.map((s) => {
+        const { prefix4 } = buildNamePrefixes(s.name);
+        const isBatchB = s.batch === 'Batch B';
+        const idx = isBatchB ? ++batchBIdx : ++batchAIdx;
+        const num = String(idx).padStart(2, '0');
+        const yearCode = isBatchB ? '2012' : '2011';
+        const loginId = `${prefix4}${yearCode}${num}`;
+        return {
+          id: s.id,
+          loginId,
+          password: deriveDefaultPassword(loginId),
+          name: s.name,
+          role: 'student',
+          batch: s.batch,
+          subject: 'Mathematics & Science',
+          classLevel: 'Class 10',
+          bankAccess: false,
+          active: true
+        };
+      });
 
   return [admin, ...teachers, ...students];
 }
 
 function loadCredentials() {
+  const seeded = buildSeededCredentials();
   if (isBrowser) {
     try {
       const raw = window.localStorage.getItem(CREDENTIALS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const byId = new Map(parsed.map((u) => [u.id, u]));
+          // Keep Master Admin aligned with documented fallback credential
+          const seededAdmin = seeded.find((u) => u.id === 'adm_01');
+          if (seededAdmin && !byId.has('adm_01')) {
+            byId.set('adm_01', seededAdmin);
+          } else if (seededAdmin && byId.get('adm_01')?.loginId?.toLowerCase() === 'gaja200627' && !byId.get('adm_01')?.password) {
+            byId.set('adm_01', seededAdmin);
+          }
+          // Ensure all 60 seeded students exist and stay synced with unified centerData roster
+          for (const s of seeded) {
+            const existing = byId.get(s.id);
+            if (!existing) {
+              byId.set(s.id, s);
+            } else if (
+              s.role === 'student' &&
+              existing.name !== s.name &&
+              (existing.loginId || '').toLowerCase() !== (s.loginId || '').toLowerCase()
+            ) {
+              byId.set(s.id, s);
+            } else if (s.role === 'student' && !existing.password) {
+              byId.set(s.id, { ...existing, password: s.password });
+            }
+          }
+          return Array.from(byId.values());
+        }
       }
     } catch {
       // ignore storage errors
     }
   }
-  return buildSeededCredentials();
+  return seeded;
 }
 
 function loadSession() {
@@ -163,7 +197,7 @@ function syncBackendJwt(loginId, password) {
   fetch(`${baseUrl}/auth/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ login_id: loginId, password })
+    body: JSON.stringify({ login_id: loginId.trim(), password })
   })
     .then((r) => (r.ok ? r.json() : null))
     .then((data) => {
@@ -175,19 +209,104 @@ function syncBackendJwt(loginId, password) {
     .catch(() => {});
 }
 
-export function login(loginId, password) {
-  const cleanId = (loginId || '').trim().toLowerCase();
-  const cleanPass = password || '';
+export async function login(loginId, password) {
+  const trimmedId = (loginId || '').trim();
+  const cleanId = trimmedId.toLowerCase();
+  const cleanPass = password ?? '';
   if (!cleanId || !cleanPass) {
     return { ok: false, error: 'Please enter both Login ID and Password.' };
   }
 
-  const creds = get(credentialsStore);
-  const match = creds.find(
-    (u) => u.loginId.toLowerCase() === cleanId && u.password === cleanPass
-  );
+  // 1. Authenticate against FastAPI backend first so JWT & DB credentials are authoritative
+  try {
+    const data = await loginApi(trimmedId, cleanPass);
+    if (data?.access_token && data?.user) {
+      if (isBrowser) {
+        try {
+          window.localStorage.setItem('marksense_token', data.access_token);
+          window.localStorage.setItem('marksense_token_v2', data.access_token);
+        } catch {
+          // ignore storage errors
+        }
+      }
 
-  if (!match) {
+      const apiUser = data.user;
+      const roleLower = (apiUser.role || 'student').toLowerCase();
+      const sessionUser = {
+        id: apiUser.id,
+        loginId: apiUser.login_id,
+        name: apiUser.name,
+        role: roleLower.toUpperCase(), // 'ADMIN' | 'TEACHER' | 'STUDENT'
+        batch: apiUser.batch,
+        subject: apiUser.subject,
+        classLevel: apiUser.class_level || 'Class 10',
+        studentId: roleLower === 'student' ? apiUser.id : undefined
+      };
+
+      // Keep local fallback store aligned with verified backend credentials
+      credentialsStore.update((list) => {
+        const idx = list.findIndex(
+          (u) => u.id === apiUser.id || u.loginId.toLowerCase() === apiUser.login_id.toLowerCase()
+        );
+        const syncedEntry = {
+          id: apiUser.id,
+          loginId: apiUser.login_id,
+          password: cleanPass,
+          name: apiUser.name,
+          role: roleLower,
+          batch: apiUser.batch,
+          subject: apiUser.subject,
+          classLevel: apiUser.class_level || 'Class 10',
+          bankAccess: Boolean(apiUser.bank_access),
+          active: apiUser.active !== false
+        };
+        if (idx >= 0) {
+          const copy = [...list];
+          copy[idx] = { ...copy[idx], ...syncedEntry };
+          return copy;
+        }
+        return [syncedEntry, ...list];
+      });
+
+      currentUser.set(sessionUser);
+      return { ok: true, user: sessionUser };
+    }
+  } catch (err) {
+    const info = formatApiError(err);
+    if (!info.isNetworkError && (info.status === 400 || info.status === 401 || info.status === 403)) {
+      return { ok: false, error: info.message || 'Invalid Login ID or Password' };
+    }
+    // Otherwise backend is offline/unreachable — fall through to local credential store
+  }
+
+  // 2. Offline fallback across ALL 60 roster students (centerData.js), Teachers, Admin, and localStorage overrides
+  const creds = get(credentialsStore);
+  const byKey = new Map();
+  for (const s of get(usersStore)) {
+    const lid = String(s.login_id || s.loginId || '').trim();
+    if (!lid) continue;
+    const roleLower = String(s.role || 'student').toLowerCase();
+    byKey.set(lid.toLowerCase(), {
+      id: s.id,
+      loginId: lid,
+      password: s.password || (roleLower === 'student' ? deriveDefaultPassword(lid) : ''),
+      name: s.full_name || s.name || lid,
+      role: roleLower,
+      batch: s.batch || 'Batch A',
+      subject: s.subject || 'Mathematics & Science',
+      classLevel: s.classLevel || 'Class 10',
+      active: s.active !== false
+    });
+  }
+  // Overlay credentialsStore (Admin, Teachers, and any admin-updated passwords in localStorage)
+  for (const u of creds) {
+    const lid = String(u.loginId || '').trim();
+    if (!lid) continue;
+    byKey.set(lid.toLowerCase(), u);
+  }
+
+  const match = byKey.get(cleanId);
+  if (!match || match.password !== cleanPass) {
     return { ok: false, error: 'Invalid Login ID or Password' };
   }
 
@@ -207,7 +326,6 @@ export function login(loginId, password) {
   };
 
   currentUser.set(sessionUser);
-  syncBackendJwt(match.loginId, cleanPass);
   return { ok: true, user: sessionUser };
 }
 

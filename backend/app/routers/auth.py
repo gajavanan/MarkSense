@@ -1,20 +1,40 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models import User
-from app.schemas import LoginRequest, LoginResponse, UserProfileOut
+from app.schemas import LoginResponse, UserProfileOut
 from app.security import verify_password, create_access_token, get_current_user
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
 @router.post("/login", response_model=LoginResponse)
-def login(payload: LoginRequest, db: Session = Depends(get_db)):
-    clean_id = (payload.login_id or "").strip().lower()
+async def login(request: Request, db: Session = Depends(get_db)):
+    content_type = (request.headers.get("content-type") or "").lower()
+    raw_id = ""
+    password = ""
+
+    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        form = await request.form()
+        raw_id = str(form.get("login_id") or form.get("username") or "")
+        password = str(form.get("password") or "")
+    else:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict):
+            raw_id = str(body.get("login_id") or body.get("username") or "")
+            password = str(body.get("password") or "")
+
+    clean_id = raw_id.strip().lower()
+    if not clean_id or not password:
+        raise HTTPException(status_code=400, detail="Please enter both Login ID and Password.")
+
     user = db.query(User).filter(func.lower(User.login_id) == clean_id).first()
-    if not user or not verify_password(payload.password, user.password_hash):
+    if not user or not verify_password(password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid Login ID or Password")
     if not user.active:
         raise HTTPException(status_code=403, detail="Account suspended by Admin")
@@ -25,6 +45,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
     token = create_access_token(user)
     return LoginResponse(
         access_token=token,
+        token_type="bearer",
         user=UserProfileOut(
             id=user.id,
             login_id=user.login_id,

@@ -1,6 +1,10 @@
 <script>
   import { getTeacherInsightsAi, formatApiError } from '$lib/api/client';
+  import { usersStore } from '$lib/stores/centerData';
+  import { evaluationStore, openStudentEvaluation } from '$lib/stores/evaluationStore';
   import { Sparkles, Users, TrendingUp, AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-svelte';
+
+  let { onSelectStudent = null } = $props();
 
   let batchFilter = $state('All'); // 'All' | 'Batch A' | 'Batch B'
   let subjectFilter = $state('All'); // 'All' | 'Mathematics' | 'Science'
@@ -20,7 +24,15 @@
     TOPIC_PERF.filter((t) => subjectFilter === 'All' || t.subject === subjectFilter)
   );
 
-  let totalStudents = $derived(batchFilter === 'All' ? 42 : 21);
+  let allRosterStudents = $derived(
+    $usersStore.filter((u) => (u.role || '').toUpperCase() === 'STUDENT')
+  );
+
+  let totalStudents = $derived(
+    batchFilter === 'All'
+      ? allRosterStudents.length || 60
+      : allRosterStudents.filter((s) => s.batch === batchFilter).length || 30
+  );
   let classAverage = $derived(
     batchFilter === 'Batch A' ? '61%' : batchFilter === 'Batch B' ? '58%' : '60%'
   );
@@ -31,15 +43,57 @@
     'Unbalanced oxygen atoms in redox chemical equations.'
   ];
 
-  const ATTENTION_STUDENTS = [
-    { name: 'Aarav Sharma', id: 'STU_A01', batch: 'Batch A', weakTopic: 'Factorisation', score: '38%' },
-    { name: 'Rohan Verma', id: 'STU_A04', batch: 'Batch A', weakTopic: 'Chemical Reactions', score: '41%' },
-    { name: 'Sneha Iyer', id: 'STU_B02', batch: 'Batch B', weakTopic: 'Factorisation', score: '36%' }
-  ];
+  // Dynamically include every student with evaluation records or weak mastery (including Diya Patel STU_A02)
+  let attentionStudents = $derived.by(() => {
+    const out = [];
+    const seen = new Set();
+
+    for (const ev of $evaluationStore) {
+      if (!ev?.student_id || seen.has(ev.student_id)) continue;
+      seen.add(ev.student_id);
+      const maxP = Number(ev.total_possible || ev.max_marks || 0);
+      const earned = Number(ev.teacher_awarded ?? ev.ai_suggested_marks ?? ev.total_awarded ?? 0);
+      const pct = maxP > 0 ? Math.round((earned / maxP) * 100) : 0;
+      out.push({
+        name: ev.student_name,
+        id: ev.student_id,
+        batch: ev.batch || 'Batch A',
+        weakTopic: ev.topic || ev.subject || 'Written Eval',
+        score: `${pct}%`,
+        status: ev.eval_status || ev.status
+      });
+    }
+
+    for (const st of allRosterStudents) {
+      if (seen.has(st.id)) continue;
+      const hist = Array.isArray(st.topicHistory) ? st.topicHistory.filter((h) => (h.gradedQuestions || 0) > 0 && (h.possible || 0) > 0) : [];
+      if (hist.length === 0) continue;
+      const worst = hist
+        .map((h) => ({ topic: h.topic, pct: Math.round(((h.earned + 2) / (h.possible + 4)) * 100) }))
+        .sort((a, b) => a.pct - b.pct)[0];
+      if (worst && worst.pct < 60) {
+        seen.add(st.id);
+        out.push({
+          name: st.name,
+          id: st.id,
+          batch: st.batch || 'Batch A',
+          weakTopic: worst.topic,
+          score: `${worst.pct}%`
+        });
+      }
+    }
+
+    return out.slice(0, 8);
+  });
 
   let filteredAttention = $derived(
-    ATTENTION_STUDENTS.filter((s) => batchFilter === 'All' || s.batch === batchFilter)
+    attentionStudents.filter((s) => batchFilter === 'All' || s.batch === batchFilter)
   );
+
+  function openStudentEvalCard(studentId) {
+    openStudentEvaluation(studentId, 'evaluation');
+    onSelectStudent?.(studentId);
+  }
 
   async function refreshAiInsights() {
     isRefreshing = true;
@@ -213,8 +267,12 @@
     <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
       <h3 class="text-sm font-bold text-slate-900 mb-3">Students Needing Attention</h3>
       <div class="space-y-2">
-        {#each filteredAttention as st}
-          <div class="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
+        {#each filteredAttention as st (st.id)}
+          <button
+            type="button"
+            onclick={() => openStudentEvalCard(st.id)}
+            class="w-full text-left flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-200 hover:border-purple-400 hover:bg-purple-50/40 transition text-xs cursor-pointer"
+          >
             <div>
               <span class="font-bold text-slate-800">{st.name}</span>
               <span class="text-slate-500 ml-1">({st.id} • {st.batch})</span>
@@ -222,7 +280,7 @@
             <span class="px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-semibold">
               {st.weakTopic}: {st.score}
             </span>
-          </div>
+          </button>
         {/each}
       </div>
     </div>

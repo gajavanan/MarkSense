@@ -1149,7 +1149,7 @@ function generateQuestions() {
 export const INITIAL_QUESTIONS = generateQuestions();
 
 const BATCH_A_NAMES = [
-  'Aarav Sharma', 'Ananya Verma', 'Vivaan Nair', 'Ishita Kulkarni', 'Aditya Rao',
+  'Aarav Sharma', 'Diya Patel', 'Vivaan Nair', 'Ishita Kulkarni', 'Aditya Rao',
   'Saanvi Iyer', 'Rohan Deshmukh', 'Meenakshi Pillai', 'Karthik Subramanian', 'Neha Gupta',
   'Siddharth Joshi', 'Tanvi Chatterjee', 'Pranav Menon', 'Aishwarya Reddy', 'Devansh Patel',
   'Shruti Bansal', 'Arjun Malhotra', 'Nandini Krishnan', 'Kabir Mehta', 'Pooja Sengupta',

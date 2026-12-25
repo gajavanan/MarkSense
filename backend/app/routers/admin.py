@@ -10,6 +10,7 @@ from app.schemas import (
     UpdatePasswordRequest,
     UserProfileOut,
 )
+from app.analytics import collect_unified_students
 from app.security import require_admin, hash_password
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -19,13 +20,9 @@ def _log_audit(db: Session, actor_id: str, action: str):
     db.add(AuditLog(id=f"LOG_{int(time.time() * 1000)}", actor_id=actor_id, action=action))
 
 
-@router.get("/activity")
-def get_admin_activity(
-    admin: User = Depends(require_admin),
-    db: Session = Depends(get_db),
-):
-    teachers = db.query(User).filter(User.role == "teacher").all()
-    students = db.query(User).filter(User.role == "student").all()
+def _build_admin_overview(db: Session):
+    teachers = db.query(User).filter(func.lower(User.role) == "teacher").all()
+    students = collect_unified_students(db)
     approved_q = db.query(Question).filter(Question.status == "APPROVED").count()
     pending_q = db.query(Question).filter(Question.status == "PENDING").count()
     notes_count = db.query(TopicNote).count()
@@ -51,21 +48,6 @@ def get_admin_activity(
             }
         )
 
-    student_rows = []
-    for s in students:
-        att = db.query(Attempt).filter(Attempt.student_id == s.id).order_by(Attempt.started_at.desc()).first()
-        w13_status = att.status if att else "Not Started"
-        student_rows.append(
-            {
-                "id": s.id,
-                "name": s.name,
-                "login_id": s.login_id,
-                "batch": s.batch,
-                "last_active_at": s.last_active_at,
-                "w13_status": w13_status,
-            }
-        )
-
     return {
         "kpis": {
             "active_teachers": len(teachers),
@@ -76,27 +58,72 @@ def get_admin_activity(
             "completed_batch_tests": completed_tests,
         },
         "teachers": teacher_summaries,
-        "students": student_rows,
+        "students": students,
     }
+
+
+@router.get("/activity")
+def get_admin_activity(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return _build_admin_overview(db)
+
+
+@router.get("/overview")
+def get_admin_overview(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return _build_admin_overview(db)
+
+
+@router.get("/users")
+def list_users_unified(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    users = db.query(User).filter(func.lower(User.role) != "admin").all()
+    seen_ids = set()
+    out = []
+    for u in users:
+        if u.id in seen_ids:
+            continue
+        seen_ids.add(u.id)
+        out.append(
+            UserProfileOut(
+                id=u.id,
+                login_id=u.login_id,
+                name=u.name,
+                role=u.role,
+                batch=u.batch,
+                subject=u.subject,
+                class_level=u.class_level,
+                bank_access=u.bank_access,
+                active=u.active,
+            )
+        )
+    # Merge any student referenced in attempts/answers/marks not present in users table
+    for s in collect_unified_students(db):
+        if s["student_id"] in seen_ids:
+            continue
+        seen_ids.add(s["student_id"])
+        out.append(
+            UserProfileOut(
+                id=s["student_id"],
+                login_id=s["login_id"],
+                name=s["full_name"],
+                role="student",
+                batch=s["batch"],
+                subject=s["subject"],
+                class_level=s["class_level"],
+                bank_access=s["bank_access"],
+                active=s["active"],
+            )
+        )
+    return out
 
 
 @router.get("/accounts")
 def list_accounts(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    users = db.query(User).filter(User.role != "admin").all()
-    return [
-        UserProfileOut(
-            id=u.id,
-            login_id=u.login_id,
-            name=u.name,
-            role=u.role,
-            batch=u.batch,
-            subject=u.subject,
-            class_level=u.class_level,
-            bank_access=u.bank_access,
-            active=u.active,
-        )
-        for u in users
-    ]
+    return list_users_unified(admin=admin, db=db)
 
 
 @router.post("/accounts", response_model=UserProfileOut)
@@ -146,11 +173,14 @@ def update_account_credentials(
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    user = db.query(User).filter(User.id == user_id).first()
+    user = (
+        db.query(User).filter(User.id == user_id).first()
+        or db.query(User).filter(func.lower(User.login_id) == user_id.strip().lower()).first()
+    )
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     clean_id = payload.login_id.strip()
-    conflict = db.query(User).filter(User.id != user_id, func.lower(User.login_id) == clean_id.lower()).first()
+    conflict = db.query(User).filter(User.id != user.id, func.lower(User.login_id) == clean_id.lower()).first()
     if conflict:
         raise HTTPException(status_code=409, detail="Login ID already in use")
     user.login_id = clean_id

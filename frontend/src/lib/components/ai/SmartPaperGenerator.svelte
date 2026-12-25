@@ -24,10 +24,11 @@
     syncedBatch = 'Batch A'
   } = $props();
 
-  function computeDistribution(total) {
+  function computeDistribution(total, lMarks = 4) {
     const t = Math.max(4, Math.round(Number(total) || 20));
-    const long = Math.floor((t * 0.4) / 4);
-    const remAfterLong = t - long * 4;
+    const lm = Math.max(1, Math.min(20, Math.round(Number(lMarks) || 4)));
+    const long = Math.floor((t * 0.4) / lm);
+    const remAfterLong = t - long * lm;
     let short = Math.floor((t * 0.4) / 2);
     if (short * 2 > remAfterLong) short = Math.floor(remAfterLong / 2);
     const mcq = remAfterLong - short * 2;
@@ -41,6 +42,7 @@
   let batch = $state('Batch A');
 
   // Question distribution
+  let longMarks = $state(4);
   let mcqCount = $state(4);
   let shortCount = $state(4);
   let longCount = $state(2);
@@ -49,11 +51,11 @@
   $effect(() => {
     const nextSubject = syncedSubject || 'Mathematics';
     const nextMarks = Math.max(4, Math.round(Number(syncedMarks) || 20));
-    const dist = computeDistribution(nextMarks);
+    const dist = computeDistribution(nextMarks, longMarks);
     const useMcq = syncedMcq !== null && syncedMcq !== undefined ? Number(syncedMcq) : dist.mcq;
     const useShort = syncedShort !== null && syncedShort !== undefined ? Number(syncedShort) : dist.short;
     const useLong = syncedLong !== null && syncedLong !== undefined ? Number(syncedLong) : dist.long;
-    const validPropDist = useMcq * 1 + useShort * 2 + useLong * 4 === nextMarks;
+    const validPropDist = useMcq * 1 + useShort * 2 + useLong * Number(longMarks) === nextMarks;
 
     if (subject !== nextSubject) {
       subject = nextSubject;
@@ -66,17 +68,26 @@
     durationMinutes =
       syncedDuration !== null && syncedDuration !== undefined && Number(syncedDuration) > 0
         ? Number(syncedDuration)
-        : Math.round(nextMarks * 1.5);
+        : Math.max(15, Math.round(nextMarks * 1.5));
     batch = syncedBatch === 'Batch B' ? 'Batch B' : 'Batch A';
   });
 
   function onTargetMarksChange() {
     const t = Math.max(4, Math.round(Number(targetMarks) || 20));
-    const { mcq, short, long } = computeDistribution(t);
+    const { mcq, short, long } = computeDistribution(t, longMarks);
     mcqCount = mcq;
     shortCount = short;
     longCount = long;
-    durationMinutes = Math.round(t * 1.5);
+    durationMinutes = Math.max(15, Math.round(t * 1.5));
+  }
+
+  function setLongMarksPreset(val) {
+    const lm = Math.max(1, Math.min(20, Math.round(Number(val) || 4)));
+    longMarks = lm;
+    const nextTotal = Number(mcqCount) * 1 + Number(shortCount) * 2 + Number(longCount) * lm;
+    if (nextTotal > 0) {
+      durationMinutes = Math.max(15, Math.round(nextTotal * 1.5));
+    }
   }
 
   // Difficulty distribution (%)
@@ -104,7 +115,7 @@
   }
 
   let computedTotalMarks = $derived(
-    Number(mcqCount) * 1 + Number(shortCount) * 2 + Number(longCount) * 4
+    Number(mcqCount) * 1 + Number(shortCount) * 2 + Number(longCount) * Number(longMarks)
   );
   let blueprintValid = $derived(
     computedTotalMarks === Number(targetMarks) && selectedChapters.length > 0
@@ -121,6 +132,7 @@
         req_1m: Number(mcqCount),
         req_2m: Number(shortCount),
         req_4m: Number(longCount),
+        long_marks: Math.max(1, Math.min(20, Math.round(Number(longMarks) || 4))),
         mcq_count: Number(mcqCount),
         short_count: Number(shortCount),
         long_count: Number(longCount),
@@ -194,7 +206,7 @@
         id: `SP-LA-${i + 1}`,
         type: 'LONG',
         section: 'Section C (Long Answer)',
-        marks: 4,
+        marks: Math.max(1, Math.min(20, Math.round(Number(longMarks) || 4))),
         chapter: selectedChapters[i % Math.max(1, selectedChapters.length)] || tpl.chapter,
         difficulty: 'Hard',
         prompt: tpl.prompt,
@@ -322,9 +334,33 @@
             <input id="sp-sa" type="number" min="0" max="15" bind:value={shortCount} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm bg-white" />
           </div>
           <div>
-            <label class="block text-[11px] text-slate-500 mb-1" for="sp-la">Long (4m)</label>
+            <label class="block text-[11px] text-slate-500 mb-1" for="sp-la">Long ({longMarks}m)</label>
             <input id="sp-la" type="number" min="0" max="10" bind:value={longCount} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm bg-white" />
           </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 mt-3 text-[11px]">
+          <label class="font-semibold text-slate-600" for="sp-lm">Long Q Weight:</label>
+          <input
+            id="sp-lm"
+            type="number"
+            min="1"
+            max="20"
+            step="1"
+            value={longMarks}
+            onchange={(e) => setLongMarksPreset(e.currentTarget.value)}
+            class="w-12 rounded border border-slate-300 px-1.5 py-0.5 text-xs font-bold text-center bg-white"
+          />
+          {#each [4, 5, 10] as preset}
+            <button
+              type="button"
+              onclick={() => setLongMarksPreset(preset)}
+              class="px-2 py-0.5 rounded font-semibold border cursor-pointer {Number(longMarks) === preset
+                ? 'bg-purple-600 text-white border-purple-600'
+                : 'bg-white text-slate-600 border-slate-200 hover:bg-purple-50'}"
+            >
+              {preset}m
+            </button>
+          {/each}
         </div>
       </div>
 

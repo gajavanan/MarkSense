@@ -1,6 +1,7 @@
 import { writable } from 'svelte/store';
 
 const STORAGE_KEY = 'marksense_evaluations_v1';
+const SUBMITTED_STORAGE_KEY = 'marksense_submitted_evaluations';
 const isBrowser = typeof window !== 'undefined';
 
 export function roundHalf(val) {
@@ -357,10 +358,62 @@ export const INITIAL_EVALUATION_SUBMISSIONS = [
     ]
   },
   {
+    attempt_id: 'ATT_8805',
+    student_id: 'STU_A02',
+    student_name: 'Diya Patel',
+    student_login_id: 'Diya201102',
+    batch: 'Batch A',
+    paper_id: 'PV_2026_W12_SCI',
+    paper_title: 'Weekly Assessment W12 — Class 10 Science',
+    subject: 'Science',
+    status: 'AI_EVALUATED',
+    eval_status: 'AI_EVALUATED',
+    total_awarded: 0.0,
+    total_possible: 2.0,
+    questions: [
+      {
+        question_id: 'Q_SCI_OHM_DIYA',
+        section: 'Section B (Short)',
+        topic: 'Electricity',
+        type: 'SHORT',
+        max_marks: 2.0,
+        prompt: 'Calculate the resistance of a conductor if a current of 2 A flows through it under a potential difference of 12 V.',
+        student_answer: 'Using Ohm’s law: V = I × R\nR = V / I = 12 / 2 = 6',
+        answer_key: 'R = 6 Ω',
+        marking_scheme: [
+          'Ohm’s law formula (R = V/I) (1m)',
+          'Correct calculation & SI unit (Ω) (1m)'
+        ],
+        ai_suggested_marks: 1.5,
+        ai_confidence: 86,
+        ai_confidence_label: 'High',
+        ai_step_breakdown: [
+          {
+            step_label: 'Correct formula (R = V / I)',
+            max_step_marks: 1.0,
+            awarded_step_marks: 1.0,
+            earned: true,
+            note: 'Applied Ohm’s law correctly.'
+          },
+          {
+            step_label: 'Correct calculation & SI unit (Ω)',
+            max_step_marks: 1.0,
+            awarded_step_marks: 0.5,
+            earned: false,
+            note: 'Numeric answer 6 is right; SI unit Ω is missing (-0.5m).'
+          }
+        ],
+        ai_feedback: 'Formula and numerical value (6) are correct, but the SI unit (Ω / Ohm) is missing in the final answer.',
+        awarded_marks: null,
+        teacher_feedback: ''
+      }
+    ]
+  },
+  {
     attempt_id: 'ATT_8804',
     student_id: 'STU_A04',
-    student_name: 'Rohan Verma',
-    student_login_id: 'Roha201104',
+    student_name: 'Ishita Kulkarni',
+    student_login_id: 'Ishi201104',
     batch: 'Batch A',
     paper_id: 'PV_2026_W12_SCI',
     paper_title: 'Weekly Assessment W12 — Class 10 Science',
@@ -415,22 +468,153 @@ export const INITIAL_EVALUATION_SUBMISSIONS = [
   }
 ];
 
+export function deriveEvalStage(status, evalStatus) {
+  const s = String(evalStatus || status || '').toUpperCase();
+  if (s === 'UPDATED_FINALIZED' || s === 'FINALIZED' || s === 'GRADED') return 'FINALIZED';
+  if (s === 'AI_EVALUATED') return 'AI_EVALUATED';
+  return 'PENDING';
+}
+
+function evalSortWeight(ev) {
+  const stage = deriveEvalStage(ev?.status, ev?.eval_status);
+  if (stage === 'PENDING') return 0; // Newly submitted / Needs Evaluation first
+  if (stage === 'AI_EVALUATED') return 1;
+  return 2;
+}
+
+export function sortEvaluationsNewestFirst(list) {
+  return [...(list || [])].sort((a, b) => {
+    const wa = evalSortWeight(a);
+    const wb = evalSortWeight(b);
+    if (wa !== wb) return wa - wb;
+    const ta = a?.submitted_at ? Date.parse(a.submitted_at) || 0 : 0;
+    const tb = b?.submitted_at ? Date.parse(b.submitted_at) || 0 : 0;
+    return tb - ta;
+  });
+}
+
+export function normalizeEvaluation(sub) {
+  if (!sub) return null;
+  const qs = Array.isArray(sub.questions) ? sub.questions : [];
+  const primary = qs.find((q) => q.type === 'SHORT' || q.type === 'LONG') || qs[0] || {};
+  const breakdown = Array.isArray(sub.ai_breakdown)
+    ? sub.ai_breakdown
+    : Array.isArray(primary.ai_step_breakdown)
+      ? primary.ai_step_breakdown
+      : [];
+  const stage = deriveEvalStage(sub.status, sub.eval_status);
+  const missingSteps = Array.isArray(sub.missing_steps)
+    ? sub.missing_steps
+    : breakdown.filter((b) => !b.earned).map((b) => b.step_label || b.criterion || '');
+  const mistakes = Array.isArray(sub.mistakes)
+    ? sub.mistakes
+    : breakdown.filter((b) => !b.earned && b.note).map((b) => b.note);
+
+  return {
+    ...sub,
+    topic: sub.topic || primary.topic || 'General',
+    question_prompt: sub.question_prompt || primary.prompt || '',
+    max_marks: Number(sub.max_marks || primary.max_marks || sub.total_possible || 0),
+    typed_answer: sub.typed_answer ?? primary.student_answer ?? '',
+    expected_answer: sub.expected_answer ?? primary.answer_key ?? '',
+    marking_scheme: Array.isArray(sub.marking_scheme) && sub.marking_scheme.length > 0
+      ? sub.marking_scheme
+      : Array.isArray(primary.marking_scheme)
+        ? primary.marking_scheme
+        : [],
+    ai_breakdown: breakdown,
+    ai_suggested_marks:
+      sub.ai_suggested_marks !== undefined && sub.ai_suggested_marks !== null
+        ? sub.ai_suggested_marks
+        : primary.ai_suggested_marks ?? null,
+    ai_feedback: sub.ai_feedback ?? primary.ai_feedback ?? null,
+    missing_steps: missingSteps,
+    mistakes,
+    teacher_awarded:
+      sub.teacher_awarded !== undefined && sub.teacher_awarded !== null
+        ? sub.teacher_awarded
+        : primary.awarded_marks ?? null,
+    eval_status: stage,
+    questions: qs
+  };
+}
+
+export function mergeEvaluations(existingList, incomingList) {
+  const byAttemptId = new Map();
+  const attemptByStudentPaper = new Map();
+
+  const upsert = (raw, preferIncoming) => {
+    const norm = normalizeEvaluation(raw);
+    if (!norm?.attempt_id) return;
+    const spKey = norm.student_id && norm.paper_id ? `${norm.student_id}::${norm.paper_id}` : '';
+    const existingSpAttemptId = spKey ? attemptByStudentPaper.get(spKey) : null;
+    const existing =
+      byAttemptId.get(norm.attempt_id) ||
+      (existingSpAttemptId ? byAttemptId.get(existingSpAttemptId) : null);
+
+    if (existing) {
+      // Never regress a finalized evaluation back to pending if cached data is stale
+      const existingFinal = deriveEvalStage(existing.status, existing.eval_status) === 'FINALIZED';
+      const incomingFinal = deriveEvalStage(norm.status, norm.eval_status) === 'FINALIZED';
+      const chosen = preferIncoming
+        ? existingFinal && !incomingFinal && existing.attempt_id === norm.attempt_id
+          ? existing
+          : { ...existing, ...norm }
+        : incomingFinal
+          ? { ...existing, ...norm }
+          : existing;
+      if (existingSpAttemptId && existingSpAttemptId !== chosen.attempt_id) {
+        byAttemptId.delete(existingSpAttemptId);
+      }
+      byAttemptId.set(chosen.attempt_id, normalizeEvaluation(chosen));
+      if (spKey) attemptByStudentPaper.set(spKey, chosen.attempt_id);
+      return;
+    }
+
+    byAttemptId.set(norm.attempt_id, norm);
+    if (spKey) attemptByStudentPaper.set(spKey, norm.attempt_id);
+  };
+
+  for (const raw of existingList || []) upsert(raw, false);
+  for (const raw of incomingList || []) upsert(raw, true);
+
+  return sortEvaluationsNewestFirst(Array.from(byAttemptId.values()));
+}
+
 function loadInitial() {
+  const defaults = INITIAL_EVALUATION_SUBMISSIONS.map((s) => normalizeEvaluation(structuredClone(s)));
   if (isBrowser) {
     try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
+      const cachedRaw = window.localStorage.getItem(STORAGE_KEY);
+      const cached = cachedRaw ? JSON.parse(cachedRaw) : [];
+      const submittedRaw = window.localStorage.getItem(SUBMITTED_STORAGE_KEY);
+      const submitted = submittedRaw ? JSON.parse(submittedRaw) : [];
+      let merged = defaults;
+      if (Array.isArray(cached) && cached.length > 0) merged = mergeEvaluations(merged, cached);
+      if (Array.isArray(submitted) && submitted.length > 0) merged = mergeEvaluations(merged, submitted);
+      return merged;
     } catch {
       // ignore storage errors
     }
   }
-  return structuredClone(INITIAL_EVALUATION_SUBMISSIONS);
+  return sortEvaluationsNewestFirst(defaults);
 }
 
 export const evaluationStore = writable(loadInitial());
+export const selectedStudentId = writable(null);
+export const requestedTeacherTab = writable(null);
+
+export function mergeEvaluationsIntoStore(incomingList) {
+  if (!Array.isArray(incomingList) || incomingList.length === 0) return;
+  evaluationStore.update((current) => mergeEvaluations(current, incomingList));
+}
+
+export function openStudentEvaluation(studentId, tab = 'evaluation') {
+  if (studentId) {
+    selectedStudentId.set(studentId);
+  }
+  requestedTeacherTab.set(tab);
+}
 
 if (isBrowser) {
   evaluationStore.subscribe((val) => {
@@ -443,8 +627,80 @@ if (isBrowser) {
 }
 
 /**
+ * Detect blank, placeholder, or random gibberish written answers so invalid text gets 0 marks.
+ */
+export function isGibberishAnswerLocal(studentAnswer, question = {}) {
+  const text = String(studentAnswer || '').trim();
+  if (!text) return true;
+  const low = text.toLowerCase();
+  const nonAnswers = new Set([
+    'na', 'n/a', 'none', 'nil', 'null', 'idk', 'dont know', "don't know",
+    'no idea', 'nothing', 'pass', 'skip', 'blank', 'asdf', 'qwerty', 'test'
+  ]);
+  if (nonAnswers.has(low)) return true;
+  if (!/[a-zA-Z0-9]/.test(text)) return true;
+  if (/\d/.test(text) || /=|->|=>|\+|\*|\^|²|³|√|Ω/.test(text)) return false;
+
+  const domainText = `${question.prompt || ''} ${question.answer_key || ''} ${question.topic || ''}`.toLowerCase();
+  const domainWords = new Set((domainText.match(/[a-zA-Z]{2,}/g) || []));
+  const tokens = (low.match(/[a-zA-Z]{2,}/g) || []);
+  if (tokens.length === 0) return true;
+  if (tokens.some((t) => domainWords.has(t))) return false;
+
+  const sciMath = new Set([
+    'ohm', 'law', 'volt', 'amp', 'watt', 'joule', 'acid', 'base', 'salt', 'ph',
+    'redox', 'heat', 'mass', 'force', 'lens', 'mirror', 'root', 'roots', 'zero',
+    'factor', 'ratio', 'area', 'angle', 'sin', 'cos', 'tan', 'sec', 'cot', 'lcm',
+    'hcf', 'sum', 'term', 'bpt', 'thales', 'iron', 'water', 'copper', 'hydrogen',
+    'oxygen', 'blood', 'heart', 'series', 'parallel', 'current', 'voltage', 'circuit',
+    'concave', 'convex', 'real', 'virtual', 'inverted', 'equal', 'similar', 'triangle',
+    'equation', 'formula', 'step', 'answer', 'because', 'therefore', 'since'
+  ]);
+  if (tokens.some((t) => sciMath.has(t))) return false;
+
+  const looksReal = (w) => {
+    if (w.length < 2) return false;
+    if (!/[aeiouy]/.test(w)) return false;
+    if (/(.)\1{2,}/.test(w)) return false;
+    if (/[bcdfghjklmnpqrstvwxz]{4,}/.test(w)) return false;
+    const vowels = (w.match(/[aeiouy]/g) || []).length;
+    if (w.length >= 6 && vowels / w.length < 0.2) return false;
+    return true;
+  };
+  const meaningful = tokens.filter(looksReal);
+  return meaningful.length < 2 || meaningful.length / tokens.length < 0.5;
+}
+
+export function buildLocalImprovementSuggestion(question, awarded, maxM, missing = []) {
+  if (String(question?.type || 'SHORT').toUpperCase() === 'MCQ') return '';
+  const maxVal = roundHalf(maxM || question?.max_marks || 2);
+  const awdVal = roundHalf(awarded ?? 0);
+  if (awdVal >= maxVal && maxVal > 0) {
+    return `Well-structured CBSE board answer (${awdVal}/${maxVal}). Keep stating the formula first, showing intermediate steps, and boxing the final answer with units.`;
+  }
+  const key = question?.answer_key || question?.correct_answer || '';
+  const promptLow = String(question?.prompt || question?.question_text || '').toLowerCase();
+  const topicLow = String(question?.topic || '').toLowerCase();
+  const missText = missing.length > 0 ? `Missing/weak areas: ${missing.join(', ')}. ` : '';
+
+  if (promptLow.includes('lcm') || promptLow.includes('hcf')) {
+    return `${missText}Write the formula LCM(a, b) = (a × b) / HCF(a, b) or show prime factorisation first, substitute the numbers, and box the final answer (${key}) for full ${maxVal} marks.`;
+  }
+  if (topicLow.includes('factor') || topicLow.includes('quadratic')) {
+    return `${missText}Write standard form ax² + bx + c = 0, show middle-term splitting and grouping, double-check signs, and box the final roots (${key}) for full ${maxVal} marks.`;
+  }
+  if (topicLow.includes('electricity') || promptLow.includes('ohm') || promptLow.includes('resistance')) {
+    return `${missText}State given values with SI units, write the formula (V = IR / R = V/I / H = VIt), show substitution, and box the final value with its SI unit (${key}) for full ${maxVal} marks.`;
+  }
+  if (topicLow.includes('chemical') || promptLow.includes('balance')) {
+    return `${missText}Write the skeleton equation first, balance each element systematically, and include physical state symbols (s), (l), (g), (aq) (${key}) for full ${maxVal} marks.`;
+  }
+  return `${missText}Start by stating the formula/concept clearly, show every intermediate step cleanly, and box the final answer${key ? ` (${key})` : ''} with units to earn full ${maxVal} marks.`;
+}
+
+/**
  * Deterministic client-side fallback matching backend/app/ai_evaluator.py
- * Strictly awards 0.5-mark CBSE step increments and never finalizes official marks.
+ * Strictly awards 0.5-mark CBSE step increments, assigns 0 for gibberish, and never finalizes official marks.
  */
 export function runLocalAiEvaluation(question) {
   const maxM = roundHalf(question.max_marks || 1);
@@ -457,8 +713,9 @@ export function runLocalAiEvaluation(question) {
       ai_suggested_marks: 0,
       ai_confidence: 96,
       ai_confidence_label: 'High',
-      ai_step_breakdown: [{ step_label: 'Response', max_step_marks: maxM, awarded_step_marks: 0, earned: false, note: 'Blank answer submitted.' }],
-      ai_feedback: 'Blank submission detected. Award 0 marks.'
+      ai_step_breakdown: [{ step_label: 'Response', max_step_marks: maxM, awarded_step_marks: 0, earned: false, note: 'No valid working or concept shown.' }],
+      ai_feedback: 'No valid working or concept shown',
+      improvement_suggestion: buildLocalImprovementSuggestion(question, 0, maxM, ['complete response missing'])
     };
   }
 
@@ -478,7 +735,19 @@ export function runLocalAiEvaluation(question) {
           note: ok ? 'Matches locked answer key.' : `Expected ${key}.`
         }
       ],
-      ai_feedback: ok ? 'Correct MCQ option.' : 'Incorrect MCQ selection.'
+      ai_feedback: ok ? 'Correct MCQ option.' : 'Incorrect MCQ selection.',
+      improvement_suggestion: ''
+    };
+  }
+
+  if (isGibberishAnswerLocal(ans, question)) {
+    return {
+      ai_suggested_marks: 0,
+      ai_confidence: 95,
+      ai_confidence_label: 'High',
+      ai_step_breakdown: [{ step_label: 'CBSE Step Rubric', max_step_marks: maxM, awarded_step_marks: 0, earned: false, note: 'No valid working or concept shown.' }],
+      ai_feedback: 'No valid working or concept shown',
+      improvement_suggestion: buildLocalImprovementSuggestion(question, 0, maxM, ['valid formula/concept', 'stepwise working', 'final answer'])
     };
   }
 
@@ -551,6 +820,7 @@ export function runLocalAiEvaluation(question) {
     ai_step_breakdown: breakdown,
     ai_feedback: missing.length
       ? `Suggested ${total}/${maxM} with 0.5m CBSE step credit. Note: ${missing.join(', ')}.`
-      : `All marking scheme steps met (${total}/${maxM}).`
+      : `All marking scheme steps met (${total}/${maxM}).`,
+    improvement_suggestion: buildLocalImprovementSuggestion(question, total, maxM, missing)
   };
 }

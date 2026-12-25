@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app.models import (
     User,
@@ -12,7 +13,7 @@ from app.models import (
     TopicNote,
     AuditLog,
 )
-from app.security import hash_password
+from app.security import hash_password, verify_password
 
 
 def _name_prefixes(full_name: str):
@@ -23,22 +24,26 @@ def _name_prefixes(full_name: str):
     return prefix4, pass_prefix
 
 
+def _derive_student_password(login_id: str) -> str:
+    return f"{login_id[:2].upper()}{login_id[2:4].lower()}{login_id[-2:]}"
+
+
 BATCH_A_NAMES = [
-    "Aarav Sharma", "Vihaan Verma", "Aditya Patel", "Rohan Gupta", "Ishaan Nair",
-    "Arjun Reddy", "Kabir Malhotra", "Siddharth Joshi", "Pranav Kulkarni", "Nikhil Deshmukh",
-    "Ananya Singh", "Saanvi Agarwal", "Meera Krishnan", "Tanvi Bansal", "Riya Kapoor",
-    "Neha Choudhary", "Pooja Mishra", "Shreya Saxena", "Aditi Rao", "Divya Menon",
-    "Karan Bhatia", "Varun Khanna", "Harshvardhan Jain", "Devansh Mehta", "Yashwant Tiwari",
-    "Nandini Pillai", "Lakshmi Subramanian", "Swati Gokhale", "Kavya Narayanan", "Tanya Sengupta",
+    "Aarav Sharma", "Diya Patel", "Vivaan Nair", "Ishita Kulkarni", "Aditya Rao",
+    "Saanvi Iyer", "Rohan Deshmukh", "Meenakshi Pillai", "Karthik Subramanian", "Neha Gupta",
+    "Siddharth Joshi", "Tanvi Chatterjee", "Pranav Menon", "Aishwarya Reddy", "Devansh Patel",
+    "Shruti Bansal", "Arjun Malhotra", "Nandini Krishnan", "Kabir Mehta", "Pooja Sengupta",
+    "Harshvardhan Singh", "Divya Sundaram", "Varun Kapoor", "Lakshmi Narayanan", "Nikhil Bhatia",
+    "Sneha Agarwal", "Yashwant Rao", "Aditi Joshi", "Kavya Narayanan", "Rohan Kulkarni",
 ]
 
 BATCH_B_NAMES = [
-    "Diya Menon", "Sneha Iyer", "Aryan Nair", "Ritvik Sharma", "Kunal Joshi",
-    "Manav Kulkarni", "Omkar Deshpande", "tejaswini Rao", "Bhavna Patel", "Charvi Gupta",
-    "Darshan Verma", "Esha Singh", "Farhan Khan", "Gaurav Mehta", "Hitesh Bansal",
-    "Ishaani Kapoor", "Jatin Malhotra", "Kritika Agarwal", "Lakshay Jain", "Mihir Tiwari",
-    "Nisha Choudhary", "Ojasvi Pillai", "Piyush Saxena", "Rachit Bhatia", "Samarth Khanna",
-    "Trisha Sengupta", "Udayan Mishra", "Vaishnavi Gokhale", "Yuvraj Reddy", "Zoya Akhtar",
+    "Diya Menon", "Reyansh Iyer", "Anjali Sharma", "Dhruv Nair", "Keerthana Raj",
+    "Omkar Kulkarni", "Pallavi Deshpande", "Shaurya Gupta", "Bhavna Pillai", "Tejaswini Reddy",
+    "Aryan Joshi", "Vaishnavi Patel", "Kushal Verma", "Rhea Chatterjee", "Surya Prakash",
+    "Manasi Deshmukh", "Abhinav Rao", "Janani Krishnan", "Tushar Mehta", "Shreya Banerjee",
+    "Vikramaditya Singh", "Gayathri Sundaram", "Raghav Kapoor", "Deepika Subramanian", "Kiran Bhatia",
+    "Swati Agarwal", "Mihir Kulkarni", "Aarohi Sen", "Tarun Nair", "Nithya Ramesh",
 ]
 
 MATH_TOPICS = [
@@ -360,6 +365,124 @@ def seed_database(db: Session):
     db.commit()
 
 
+_FULL_HASH_CHECK_DONE = False
+
+
+def ensure_seeded_credentials(db: Session):
+    """Idempotently upsert Master Admin, Teacher, and Student passwords on startup."""
+    global _FULL_HASH_CHECK_DONE
+    now = datetime.now(timezone.utc)
+    changed = False
+
+    def _upsert_user(
+        user_id: str,
+        login_id: str,
+        plain_password: str,
+        name: str,
+        role: str,
+        batch: str,
+        subject: str,
+        bank_access: bool,
+        force_verify: bool = False,
+    ):
+        nonlocal changed
+        existing = (
+            db.query(User).filter(User.id == user_id).first()
+            or db.query(User).filter(func.lower(User.login_id) == login_id.lower()).first()
+        )
+        norm_role = role.lower()
+        if not existing:
+            db.add(
+                User(
+                    id=user_id,
+                    login_id=login_id,
+                    password_hash=hash_password(plain_password),
+                    name=name,
+                    role=norm_role,
+                    batch=batch,
+                    subject=subject,
+                    class_level="Class 10",
+                    bank_access=bank_access,
+                    active=True,
+                    last_active_at=now,
+                )
+            )
+            changed = True
+            return
+
+        login_changed = existing.login_id != login_id
+        needs_rehash = (
+            login_changed
+            or not existing.password_hash
+            or not str(existing.password_hash).startswith("$2")
+            or (force_verify and not verify_password(plain_password, existing.password_hash))
+        )
+        if existing.name != name:
+            existing.name = name
+            changed = True
+        if existing.batch != batch:
+            existing.batch = batch
+            changed = True
+        if login_changed:
+            existing.login_id = login_id
+            changed = True
+        if needs_rehash:
+            existing.password_hash = hash_password(plain_password)
+            changed = True
+        if (existing.role or "").lower() != norm_role:
+            existing.role = norm_role
+            changed = True
+        if not existing.active:
+            existing.active = True
+            changed = True
+
+    # Master Admin & Teachers: always verify bcrypt hash on startup
+    _upsert_user("adm_01", "Gaja200627", "GAja27", "Gajavanan R", "admin", "All", "Mathematics & Science", True, force_verify=True)
+    _upsert_user("tch_01", "Meer198814", "MEer14", "Meera Nair", "teacher", "Both Batches", "Mathematics", True, force_verify=True)
+    _upsert_user("tch_02", "Ragh198522", "RAgh22", "Raghavendra Iyer", "teacher", "Both Batches", "Science", True, force_verify=True)
+    _upsert_user("tch_03", "Anan199109", "ANan09", "Ananya Krishnan", "teacher", "Both Batches", "Mathematics & Science", True, force_verify=True)
+
+    # Seeded Batch A & Batch B Students: full sync so all 60 roster IDs match frontend seedData.js
+    verify_students = not _FULL_HASH_CHECK_DONE
+    for idx, full_name in enumerate(BATCH_A_NAMES, start=1):
+        clean_name = full_name[0].upper() + full_name[1:]
+        p4, _ = _name_prefixes(clean_name)
+        num = f"{idx:02d}"
+        login_id = f"{p4}2011{num}"
+        _upsert_user(
+            f"STU_A{num}",
+            login_id,
+            _derive_student_password(login_id),
+            clean_name,
+            "student",
+            "Batch A",
+            "Mathematics & Science",
+            False,
+            force_verify=verify_students,
+        )
+
+    for idx, full_name in enumerate(BATCH_B_NAMES, start=1):
+        clean_name = full_name[0].upper() + full_name[1:]
+        p4, _ = _name_prefixes(clean_name)
+        num = f"{idx:02d}"
+        login_id = f"{p4}2012{num}"
+        _upsert_user(
+            f"STU_B{num}",
+            login_id,
+            _derive_student_password(login_id),
+            clean_name,
+            "student",
+            "Batch B",
+            "Mathematics & Science",
+            False,
+            force_verify=verify_students,
+        )
+
+    _FULL_HASH_CHECK_DONE = True
+    if changed:
+        db.commit()
+
+
 def ensure_subject_papers(db: Session):
     """Idempotently ensure separate Mathematics and Science subject papers exist for Batch A & B."""
     for batch_name, suffix in [("Batch A", ""), ("Batch B", "_B")]:
@@ -408,5 +531,145 @@ def ensure_subject_papers(db: Session):
                 )
                 for idx, q in enumerate(s_qs, start=1):
                     db.add(PaperQuestion(paper_id=sci_id, question_id=q.id, order_index=idx))
+
+    db.commit()
+
+
+def ensure_roster_and_evaluations(db: Session):
+    """Idempotently ensure Diya Patel (STU_A02 / Diya201102, Batch A) and her evaluation attempt exist."""
+    now = datetime.now(timezone.utc)
+
+    diya_a02 = db.query(User).filter(User.id == "STU_A02").first()
+    if not diya_a02:
+        conflict = db.query(User).filter(User.login_id == "Diya201102").first()
+        login_id = "Diya201102" if not conflict else "Diya201102A"
+        db.add(
+            User(
+                id="STU_A02",
+                login_id=login_id,
+                password_hash=hash_password("DIya02"),
+                name="Diya Patel",
+                role="student",
+                batch="Batch A",
+                subject="Mathematics & Science",
+                class_level="Class 10",
+                bank_access=False,
+                active=True,
+                last_active_at=now - timedelta(minutes=8),
+            )
+        )
+    elif diya_a02.name in {"Vihaan Verma", "Ananya Verma"}:
+        diya_a02.name = "Diya Patel"
+        diya_a02.login_id = "Diya201102"
+        diya_a02.password_hash = hash_password("DIya02")
+        diya_a02.role = "student"
+        diya_a02.batch = "Batch A"
+        diya_a02.active = True
+    db.flush()
+
+    # Ensure Diya Patel has an authentic Science Electricity paper, question, saved answer & AI evaluation
+    paper_id = "PV_2026_W12_SCI"
+    if not db.query(PaperVersion).filter(PaperVersion.id == paper_id).first():
+        db.add(
+            PaperVersion(
+                id=paper_id,
+                title="Weekly Assessment W12 — Class 10 Science",
+                subject="Science",
+                batch="Batch A",
+                duration_minutes=30,
+                total_marks=2,
+                is_active=False,
+                is_completed_batch_test=False,
+                published_by="tch_02",
+            )
+        )
+        db.flush()
+
+    qid = "Q_SCI_OHM_DIYA"
+    if not db.query(Question).filter(Question.id == qid).first():
+        db.add(
+            Question(
+                id=qid,
+                subject="Science",
+                chapter="Effects of Current",
+                topic="Electricity",
+                type="SHORT",
+                marks=2,
+                difficulty="Easy",
+                status="APPROVED",
+                prompt="Calculate the resistance of a conductor if a current of 2 A flows through it under a potential difference of 12 V.",
+                options=None,
+                answer_key="R = 6 Ω",
+                marking_scheme=[
+                    {"step": "Ohm's law formula (R = V/I)", "marks": 1.0},
+                    {"step": "Correct calculation & SI unit (Ω)", "marks": 1.0},
+                ],
+                author_id="tch_02",
+            )
+        )
+        db.flush()
+
+    if not db.query(PaperQuestion).filter(PaperQuestion.paper_id == paper_id, PaperQuestion.question_id == qid).first():
+        db.add(PaperQuestion(paper_id=paper_id, question_id=qid, order_index=1))
+
+    att_id = "ATT_8805"
+    if not db.query(Attempt).filter(Attempt.id == att_id).first():
+        db.add(
+            Attempt(
+                id=att_id,
+                paper_id=paper_id,
+                student_id="STU_A02",
+                status="SUBMITTED",
+                eval_status="AI_EVALUATED",
+                released=False,
+                started_at=now - timedelta(hours=3),
+                deadline_at=now - timedelta(hours=2, minutes=30),
+                submitted_at=now - timedelta(hours=2, minutes=40),
+            )
+        )
+        db.flush()
+
+    if not db.query(SavedAnswer).filter(SavedAnswer.attempt_id == att_id, SavedAnswer.question_id == qid).first():
+        db.add(
+            SavedAnswer(
+                attempt_id=att_id,
+                question_id=qid,
+                answer_text="Using Ohm’s law: V = I × R\nR = V / I = 12 / 2 = 6",
+                flagged=False,
+                answer_version=1,
+            )
+        )
+
+    if not db.query(QuestionMark).filter(QuestionMark.attempt_id == att_id, QuestionMark.question_id == qid).first():
+        db.add(
+            QuestionMark(
+                attempt_id=att_id,
+                question_id=qid,
+                max_marks=2.0,
+                awarded_marks=None,
+                status="PENDING_TEACHER",
+                teacher_feedback="",
+                ai_suggested_marks=1.5,
+                ai_confidence=86,
+                ai_confidence_label="High",
+                ai_step_breakdown=[
+                    {
+                        "step_label": "Correct formula (R = V / I)",
+                        "max_step_marks": 1.0,
+                        "awarded_step_marks": 1.0,
+                        "earned": True,
+                        "note": "Applied Ohm's law correctly.",
+                    },
+                    {
+                        "step_label": "Correct calculation & SI unit (Ω)",
+                        "max_step_marks": 1.0,
+                        "awarded_step_marks": 0.5,
+                        "earned": False,
+                        "note": "Numeric answer 6 is right; SI unit Ω is missing (-0.5m).",
+                    },
+                ],
+                ai_feedback="Formula and numerical value (6) are correct, but the SI unit (Ω / Ohm) is missing in the final answer.",
+            )
+        )
 
     db.commit()

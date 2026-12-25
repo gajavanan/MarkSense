@@ -8,19 +8,31 @@
     topicNotesStore,
     completedTestsStore,
     activePapersStore,
-    publishedPapersStore
+    publishedPapersStore,
+    submittedEvaluationsStore
   } from '$lib/stores/centerData';
+  import {
+    mergeEvaluationsIntoStore,
+    roundHalf
+  } from '$lib/stores/evaluationStore';
   import {
     computeTopicEstimate,
     generatePracticeRecommendations,
-    getStudentAssessments
+    getStudentAssessments,
+    startStudentAssessment,
+    saveStudentAnswer,
+    submitStudentAttempt,
+    submitStudentAssessmentByPaper,
+    saveSubmittedEvaluationLocal,
+    getStudentAssessmentResult,
+    getLocalStudentAttempt,
+    saveLocalStudentAttempt
   } from '$lib/api/client';
   import TopicChart from './TopicChart.svelte';
   import StudentLearningInsights from '$lib/components/ai/StudentLearningInsights.svelte';
   import {
     Clock,
     Play,
-    RotateCcw,
     Flag,
     ChevronLeft,
     ChevronRight,
@@ -92,12 +104,151 @@
   let assessmentSubjectTab = $state('All'); // 'All' | 'Mathematics' | 'Science'
   let activePaperId = $state('PV_2026_MATH_01');
   let apiAssessments = $state([]);
+  let evaluatedResult = $state(null);
+  let isLoadingResult = $state(false);
+
+  function buildQuestionMeta(item) {
+    const qLookup = new Map($questionsStore.map((q) => [q.id, q]));
+    const bankQ = qLookup.get(item.question_id || item.qId || item.questionId) || null;
+    const correctAns = item.correct_answer || item.answer_key || bankQ?.answerKey || bankQ?.answer_key || '';
+    const rawScheme = item.marking_scheme || bankQ?.markingScheme || bankQ?.marking_scheme || [];
+    const schemeLines = Array.isArray(rawScheme)
+      ? rawScheme.map((st) =>
+          typeof st === 'string'
+            ? st
+            : `${st.step || st.criterion || ''}${st.marks !== undefined ? ` (${st.marks}m)` : ''}`
+        )
+      : [];
+    const modelSol =
+      item.model_solution ||
+      [
+        ...schemeLines.map((s, idx) => `Step ${idx + 1}: ${s}`),
+        correctAns ? `Final Answer: ${correctAns}` : ''
+      ]
+        .filter(Boolean)
+        .join('\n');
+    const qType = String(item.question_type || item.type || bankQ?.type || 'SHORT').toUpperCase();
+    const maxM = Number(item.max_marks ?? item.maxMarks ?? bankQ?.marks ?? 1);
+    const awarded =
+      item.awarded_marks !== undefined && item.awarded_marks !== null
+        ? Number(item.awarded_marks)
+        : item.awardedMarks !== undefined && item.awardedMarks !== null
+          ? Number(item.awardedMarks)
+          : null;
+    const isCorrect = awarded !== null && maxM > 0 && awarded >= maxM;
+    const isPartial = awarded !== null && awarded > 0 && awarded < maxM;
+    const suggestion =
+      qType === 'MCQ'
+        ? ''
+        : item.improvement_suggestion ||
+          (isCorrect
+            ? `Well-structured CBSE board answer (${awarded}/${maxM}). Keep stating the formula first, showing intermediate steps, and boxing the final answer with units.`
+            : `Start by stating the relevant formula/theorem clearly, show intermediate working steps without skipping signs, and box the final answer${correctAns ? ` (${correctAns})` : ''} with SI units for full ${maxM} marks.`);
+    return {
+      question_id: item.question_id || item.qId || item.questionId,
+      question_text: item.question_text || item.prompt || bankQ?.prompt || '',
+      subject: item.subject || bankQ?.subject || 'Mathematics',
+      topic: item.topic || bankQ?.topic || 'General',
+      question_type: qType,
+      student_answer: item.student_answer ?? item.typedAnswer ?? item.studentAnswer ?? '',
+      correct_answer: correctAns,
+      model_solution: modelSol,
+      marking_scheme: schemeLines,
+      awarded_marks: awarded,
+      max_marks: maxM,
+      is_correct: isCorrect,
+      is_partial: isPartial,
+      step_feedback:
+        item.step_feedback ||
+        item.stepFeedback ||
+        item.teacherFeedback ||
+        (awarded === null
+          ? 'Submitted — awaiting teacher evaluation.'
+          : isCorrect
+            ? 'Full marks awarded.'
+            : awarded === 0
+              ? qType === 'MCQ'
+                ? `Incorrect option selected. Expected ${correctAns}.`
+                : 'No valid working or concept shown'
+              : 'Partial credit awarded; review the missing CBSE steps below.'),
+      improvement_suggestion: suggestion
+    };
+  }
+
+  function scoreBadgeMeta(awarded, maxM) {
+    if (awarded === null || awarded === undefined) {
+      return {
+        label: `Pending • —/${maxM} Marks`,
+        cls: 'bg-slate-100 text-slate-700 border-slate-300'
+      };
+    }
+    if (awarded >= maxM && maxM > 0) {
+      return {
+        label: `Correct • ${awarded}/${maxM} Marks`,
+        cls: 'bg-emerald-100 text-emerald-800 border-emerald-300'
+      };
+    }
+    if (awarded > 0) {
+      return {
+        label: `Partial • ${awarded}/${maxM} Marks`,
+        cls: 'bg-amber-100 text-amber-800 border-amber-300'
+      };
+    }
+    return {
+      label: `Incorrect • 0/${maxM} Marks`,
+      cls: 'bg-rose-100 text-rose-800 border-rose-300'
+    };
+  }
+
+  async function openEvaluatedSheet(paper) {
+    if (!paper) return;
+    isLoadingResult = true;
+    evaluatedResult = null;
+    view = 'result';
+    const stuId = selectedStudent?.id || selectedStudentId;
+    try {
+      const remote = await getStudentAssessmentResult(paper.id, stuId);
+      if (remote && Array.isArray(remote.questions) && remote.questions.length > 0) {
+        evaluatedResult = {
+          ...remote,
+          questions: remote.questions.map((q) => buildQuestionMeta(q))
+        };
+        return;
+      }
+    } catch {
+      // fall through to local synthesis
+    } finally {
+      isLoadingResult = false;
+    }
+    const localAtt = getLocalStudentAttempt(stuId, paper.id);
+    const localQuestions = (paper.questions || []).map((q) =>
+      buildQuestionMeta({
+        question_id: q.id,
+        question_text: q.prompt,
+        subject: q.subject || paper.subject,
+        topic: q.topic,
+        question_type: q.type,
+        student_answer: localAtt?.answers?.[q.id] ?? '',
+        max_marks: q.marks
+      })
+    );
+    const totalPossible = localQuestions.reduce((acc, q) => acc + q.max_marks, 0);
+    evaluatedResult = {
+      paper_id: paper.id,
+      paper_title: paper.title,
+      subject: paper.subject,
+      eval_status: paper.attemptStatus === 'FINALIZED' ? 'FINALIZED' : 'PENDING',
+      total_awarded: localQuestions.reduce((acc, q) => acc + (q.awarded_marks || 0), 0),
+      total_possible: totalPossible,
+      questions: localQuestions
+    };
+  }
 
   function buildDefaultSubjectPaper(subject, id, title) {
     const approved = $questionsStore.filter((q) => q.status === 'APPROVED' && q.subject === subject);
-    const mcqs = approved.filter((q) => q.type === 'MCQ' && q.marks === 1).slice(0, 4);
-    const shorts = approved.filter((q) => q.type === 'SHORT' && q.marks === 2).slice(0, 4);
-    const longs = approved.filter((q) => q.type === 'LONG' && q.marks === 4).slice(0, 2);
+    const mcqs = approved.filter((q) => q.type === 'MCQ').slice(0, 4);
+    const shorts = approved.filter((q) => q.type === 'SHORT').slice(0, 4);
+    const longs = approved.filter((q) => q.type === 'LONG').slice(0, 2);
     const picked = [...mcqs, ...shorts, ...longs];
     const totalMarks = picked.reduce((sum, q) => sum + (Number(q.marks) || 0), 0) || 20;
     const durationMinutes = Math.max(15, Math.round(totalMarks * 1.5));
@@ -129,18 +280,18 @@
     // 1. Newly published teacher papers from localStorage store
     for (const p of $publishedPapersStore) {
       if (p.batch === stuBatch || p.batch === 'Both' || p.batch === 'Both Batches') {
-        const durMin = Number(p.durationMinutes) || Math.max(15, Math.round((Number(p.totalMarks) || 20) * 1.5));
+        const durMin = computeEffectiveDurationMinutes(p);
         byId.set(p.id, {
           ...p,
           durationMinutes: durMin,
-          durationSeconds: Number(p.durationSeconds) || durMin * 60
+          durationSeconds: durMin * 60
         });
       }
     }
 
     // 2. Papers returned from FastAPI /api/v1/student/assessments
     for (const p of apiAssessments) {
-      const durMin = Number(p.duration_minutes) || Math.max(15, Math.round((Number(p.total_marks) || 20) * 1.5));
+      const durMin = computeEffectiveDurationMinutes(p);
       if (!byId.has(p.id)) {
         byId.set(p.id, {
           id: p.id,
@@ -150,6 +301,10 @@
           totalMarks: p.total_marks,
           durationMinutes: durMin,
           durationSeconds: durMin * 60,
+          attemptStatus: p.attempt_status || 'NOT_STARTED',
+          canAttempt: p.can_attempt !== undefined ? p.can_attempt : true,
+          isPreviousPending: Boolean(p.is_previous_pending),
+          attemptId: p.attempt_id || null,
           questions: (p.questions || []).map((q, idx) => ({
             ...q,
             number: idx + 1,
@@ -181,7 +336,36 @@
       );
     }
 
-    return Array.from(byId.values());
+    // Hydrate per-(student_id, paper_id) local attempt status so one student NEVER affects another
+    const stuId = selectedStudent?.id || selectedStudentId;
+    const rawList = Array.from(byId.values());
+    // Trigger reactive recompute whenever attemptState changes
+    const _rev = attemptState.answerVersion;
+    const _sub = attemptState.submitted;
+
+    return rawList.map((p, idx) => {
+      const localAtt = getLocalStudentAttempt(stuId, p.id);
+      const sharedSub = $submittedEvaluationsStore.find(
+        (s) => s.student_id === stuId && s.paper_id === p.id
+      );
+      let status = p.attemptStatus || 'NOT_STARTED';
+      const sharedStage = String(sharedSub?.eval_status || sharedSub?.status || '').toUpperCase();
+      if (sharedStage === 'FINALIZED' || sharedStage === 'UPDATED_FINALIZED' || sharedStage === 'GRADED') {
+        status = 'FINALIZED';
+      } else if (sharedSub || localAtt?.submitted) {
+        status = status === 'FINALIZED' ? 'FINALIZED' : 'SUBMITTED';
+      } else if (localAtt?.expiresAt && status === 'NOT_STARTED') {
+        status = 'IN_PROGRESS';
+      }
+      const canAttempt = status === 'NOT_STARTED' || status === 'IN_PROGRESS';
+      const isPreviousPending = (p.isPreviousPending || idx > 0) && canAttempt;
+      return {
+        ...p,
+        attemptStatus: status,
+        canAttempt,
+        isPreviousPending
+      };
+    });
   });
 
   let filteredAssessments = $derived(
@@ -189,6 +373,16 @@
       if (assessmentSubjectTab === 'All') return true;
       return p.subject === assessmentSubjectTab || p.subject === 'Mathematics & Science';
     })
+  );
+
+  let activeAndPendingAssessments = $derived(
+    filteredAssessments.filter((p) => p.canAttempt)
+  );
+  let completedAssessments = $derived(
+    filteredAssessments.filter((p) => !p.canAttempt)
+  );
+  let previousPendingCount = $derived(
+    availableAssessments.filter((p) => p.isPreviousPending).length
   );
 
   let assignedPaper = $derived(
@@ -260,119 +454,362 @@
   function saveToStorage(nextState) {
     if (typeof window === 'undefined') return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
-      if (nextState?.paperId) {
-        localStorage.setItem(`${STORAGE_KEY}_${nextState.paperId}`, JSON.stringify(nextState));
+      const stuId = selectedStudent?.id || selectedStudentId;
+      if (stuId && nextState?.paperId) {
+        saveLocalStudentAttempt(stuId, nextState.paperId, nextState);
       }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
     } catch {
       // ignore storage errors
     }
   }
 
+  function computeEffectiveDurationMinutes(paper) {
+    const total = Number(paper?.totalMarks ?? paper?.total_marks ?? 20) || 20;
+    const stored = Number(paper?.durationMinutes ?? paper?.duration_minutes ?? 0) || 0;
+    const minScaled = Math.max(30, Math.round(total * 1.5));
+    if (total >= 40 && stored <= 30) return minScaled;
+    return Math.max(stored, minScaled);
+  }
+
   function syncRemaining() {
     if (!attemptState.expiresAt) {
-      remainingSeconds = assignedPaper.durationSeconds;
+      remainingSeconds = computeEffectiveDurationMinutes(assignedPaper) * 60;
       return;
     }
     const diff = Math.max(0, Math.floor((attemptState.expiresAt - Date.now()) / 1000));
     remainingSeconds = diff;
-    if (diff === 0 && !attemptState.submitted && view === 'exam') {
-      submitAttempt();
+    if (diff === 0 && attemptState.expiresAt && !attemptState.submitted && view === 'exam') {
+      finalizeSubmission(true);
     }
   }
 
-  function startOrResumeTest(paper = assignedPaper) {
+  async function startOrResumeTest(paper = assignedPaper) {
     if (!paper) return;
-    const targetDurationSec =
-      Number(paper.durationSeconds) ||
-      (Number(paper.durationMinutes) ? Number(paper.durationMinutes) * 60 : 1800);
+    if (timerInterval) {
+      clearInterval(timerInterval);
+      timerInterval = null;
+    }
 
-    const switchedPaper = activePaperId !== paper.id || attemptState.paperId !== paper.id;
+    const effMinutes = computeEffectiveDurationMinutes(paper);
+    const targetDurationSec = effMinutes * 60;
     activePaperId = paper.id;
 
-    if (switchedPaper || !attemptState.expiresAt) {
-      let existingForPaper = null;
-      if (typeof window !== 'undefined') {
-        try {
-          const saved = localStorage.getItem(`${STORAGE_KEY}_${paper.id}`);
-          if (saved) existingForPaper = JSON.parse(saved);
-        } catch {
-          // ignore
-        }
-      }
-      const next =
-        existingForPaper && existingForPaper.expiresAt
-          ? existingForPaper
-          : {
-              paperId: paper.id,
-              expiresAt: Date.now() + targetDurationSec * 1000,
-              answers: {},
-              flagged: {},
-              answerVersion: 0,
-              submitted: false
-            };
-      attemptState = next;
+    const stuId = selectedStudent?.id || selectedStudentId;
+    const existingForPaper = getLocalStudentAttempt(stuId, paper.id);
+
+    // Completed / finalized papers open directly in read-only review mode (avoid HTTP 409)
+    if (!paper.canAttempt) {
+      attemptState = {
+        attemptId: existingForPaper?.attemptId || paper.attemptId || null,
+        paperId: paper.id,
+        expiresAt: Date.now(),
+        answers: existingForPaper?.answers || {},
+        flagged: existingForPaper?.flagged || {},
+        answerVersion: existingForPaper?.answerVersion || 0,
+        submitted: true
+      };
       currentIndex = 0;
-      saveToStorage(next);
-      if (typeof window !== 'undefined') {
-        try {
-          localStorage.setItem(`${STORAGE_KEY}_${paper.id}`, JSON.stringify(next));
-        } catch {
-          // ignore
-        }
-      }
+      remainingSeconds = 0;
+      view = 'exam';
+      return;
     }
-    syncRemaining();
+
+    let backendAttempt = null;
+    try {
+      backendAttempt = await startStudentAssessment(paper.id);
+    } catch {
+      // Offline / local-only paper fallback
+    }
+
+    const hasSavedAnswers =
+      existingForPaper && Object.keys(existingForPaper.answers || {}).length > 0;
+    const isStaleExpired =
+      existingForPaper &&
+      !existingForPaper.submitted &&
+      existingForPaper.expiresAt &&
+      existingForPaper.expiresAt <= Date.now() &&
+      !hasSavedAnswers;
+
+    let next;
+    if (backendAttempt && backendAttempt.id) {
+      const serverRemSec =
+        typeof backendAttempt.remaining_seconds === 'number' && backendAttempt.remaining_seconds > 0
+          ? backendAttempt.remaining_seconds
+          : targetDurationSec;
+      next = {
+        attemptId: backendAttempt.id,
+        paperId: paper.id,
+        expiresAt:
+          backendAttempt.status === 'IN_PROGRESS'
+            ? Date.now() + serverRemSec * 1000
+            : Date.now(),
+        answers: isStaleExpired ? {} : existingForPaper?.answers || {},
+        flagged: isStaleExpired ? {} : existingForPaper?.flagged || {},
+        answerVersion: isStaleExpired ? 0 : existingForPaper?.answerVersion || 0,
+        submitted: backendAttempt.status !== 'IN_PROGRESS'
+      };
+    } else if (existingForPaper && existingForPaper.expiresAt && !isStaleExpired) {
+      next = existingForPaper;
+    } else {
+      next = {
+        attemptId: null,
+        paperId: paper.id,
+        expiresAt: Date.now() + targetDurationSec * 1000,
+        answers: {},
+        flagged: {},
+        answerVersion: 0,
+        submitted: false
+      };
+    }
+
+    attemptState = next;
+    currentIndex = 0;
+    saveToStorage(next);
+    remainingSeconds = next.submitted
+      ? 0
+      : Math.max(0, Math.floor((next.expiresAt - Date.now()) / 1000));
     view = 'exam';
+
+    timerInterval = setInterval(() => {
+      if (attemptState.expiresAt && !attemptState.submitted && view === 'exam') {
+        syncRemaining();
+      }
+    }, 1000);
   }
 
   function recordAnswer(qId, value) {
     if (attemptState.submitted) return;
+    const nextVersion = (attemptState.answerVersion || 0) + 1;
     const next = {
       ...attemptState,
       answers: { ...attemptState.answers, [qId]: value },
-      answerVersion: attemptState.answerVersion + 1
+      answerVersion: nextVersion
     };
     attemptState = next;
     saveToStorage(next);
+
+    if (next.attemptId) {
+      saveStudentAnswer(next.attemptId, {
+        question_id: qId,
+        answer_text: String(value ?? ''),
+        flagged: Boolean(next.flagged[qId]),
+        answer_version: nextVersion
+      }).catch(() => {});
+    }
   }
 
   function toggleFlag(qId) {
     if (attemptState.submitted) return;
+    const nextVersion = (attemptState.answerVersion || 0) + 1;
+    const nextFlagged = !attemptState.flagged[qId];
     const next = {
       ...attemptState,
-      flagged: { ...attemptState.flagged, [qId]: !attemptState.flagged[qId] }
+      flagged: { ...attemptState.flagged, [qId]: nextFlagged },
+      answerVersion: nextVersion
     };
+    attemptState = next;
+    saveToStorage(next);
+
+    if (next.attemptId) {
+      saveStudentAnswer(next.attemptId, {
+        question_id: qId,
+        answer_text: String(next.answers[qId] ?? ''),
+        flagged: nextFlagged,
+        answer_version: nextVersion
+      }).catch(() => {});
+    }
+  }
+
+  function buildSubmittedEvaluationPayload(paper, attId, answersMap, flaggedMap, submittedAtIso) {
+    const stu = selectedStudent;
+    const stuId = stu?.id || selectedStudentId;
+    const stuName = stu?.name || stuId;
+    const stuLogin = stu?.loginId || stu?.login_id || stuId;
+    const stuBatch = stu?.batch || selectedBatch;
+    const qLookup = new Map($questionsStore.map((item) => [item.id, item]));
+
+    let totalAwarded = 0;
+    let totalPossible = 0;
+
+    const questions = (paper.questions || []).map((pq) => {
+      const bankQ = qLookup.get(pq.id) || qLookup.get(pq.originalQuestionId) || null;
+      const ansText = String(answersMap[pq.id] ?? '');
+      const isMcq = pq.type === 'MCQ';
+      const maxMarks = Number(pq.marks || bankQ?.marks || 1);
+      totalPossible += maxMarks;
+
+      const expected = bankQ?.answerKey || bankQ?.answer_key || '';
+      const rawScheme = bankQ?.markingScheme || bankQ?.marking_scheme || [];
+      const markingScheme = rawScheme.map((st) =>
+        typeof st === 'string'
+          ? st
+          : `${st.step || st.criterion || ''}${st.marks !== undefined ? ` (${st.marks}m)` : ''}`
+      );
+
+      let autoScore = null;
+      if (isMcq) {
+        const matches = Boolean(expected && ansText.trim().toLowerCase() === expected.trim().toLowerCase());
+        autoScore = matches ? maxMarks : 0;
+        totalAwarded += autoScore;
+      }
+
+      return {
+        question_id: pq.id,
+        section: isMcq ? 'Section A (MCQ)' : pq.type === 'LONG' ? 'Section C (Long)' : 'Section B (Short)',
+        topic: pq.topic || bankQ?.topic || 'General',
+        type: pq.type || bankQ?.type || 'SHORT',
+        max_marks: maxMarks,
+        prompt: pq.prompt || bankQ?.prompt || '',
+        question_text: pq.prompt || bankQ?.prompt || '',
+        student_answer: ansText,
+        selected_option: isMcq ? ansText : null,
+        written_answer: isMcq ? null : ansText,
+        auto_score: autoScore,
+        answer_key: expected,
+        correct_answer: expected,
+        marking_scheme: markingScheme,
+        model_solution: [
+          ...markingScheme.map((s, idx) => `Step ${idx + 1}: ${s}`),
+          expected ? `Final Answer: ${expected}` : ''
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        step_feedback: isMcq
+          ? autoScore === maxMarks
+            ? 'Correct MCQ option.'
+            : `Incorrect option selected. Expected ${expected}.`
+          : 'Submitted — awaiting teacher evaluation.',
+        improvement_suggestion: isMcq
+          ? ''
+          : `State the relevant formula/theorem first, show intermediate steps clearly, and box the final answer${expected ? ` (${expected})` : ''} for full ${maxMarks} marks.`,
+        ai_suggested_marks: autoScore,
+        ai_confidence: null,
+        ai_confidence_label: null,
+        ai_step_breakdown: null,
+        ai_feedback: null,
+        awarded_marks: autoScore,
+        teacher_feedback: '',
+        flagged: Boolean(flaggedMap[pq.id])
+      };
+    });
+
+    const primaryQ = questions.find((q) => q.type === 'SHORT' || q.type === 'LONG') || questions[0] || {};
+    const totalMarks = Number(paper.totalMarks || totalPossible);
+
+    return {
+      attempt_id: attId,
+      student_id: stuId,
+      student_name: stuName,
+      student_login_id: stuLogin,
+      batch: stuBatch,
+      paper_id: paper.id,
+      paper_title: paper.title,
+      subject: paper.subject,
+      total_marks: totalMarks,
+      submitted_at: submittedAtIso,
+      topic: primaryQ.topic || '',
+      question_prompt: primaryQ.prompt || '',
+      max_marks: primaryQ.max_marks || 0,
+      typed_answer: primaryQ.student_answer || '',
+      expected_answer: primaryQ.answer_key || '',
+      marking_scheme: primaryQ.marking_scheme || [],
+      ai_breakdown: null,
+      ai_suggested_marks: primaryQ.ai_suggested_marks ?? null,
+      ai_feedback: null,
+      missing_steps: [],
+      mistakes: [],
+      teacher_awarded: primaryQ.awarded_marks ?? null,
+      status: 'SUBMITTED',
+      eval_status: 'PENDING',
+      total_awarded: roundHalf(totalAwarded),
+      total_possible: roundHalf(totalPossible || totalMarks),
+      questions
+    };
+  }
+
+  async function finalizeSubmission(isAuto = false) {
+    if (attemptState.submitted) return;
+    if (!isAuto && typeof window !== 'undefined') {
+      const ok = window.confirm('Submit your assessment now? You will not be able to change your answers afterward.');
+      if (!ok) return;
+    }
+
+    const answersPayload = (assignedPaper.questions || []).map((q) => {
+      const rawAns = String(attemptState.answers[q.id] ?? '');
+      const isMcq = q.type === 'MCQ';
+      return {
+        question_id: q.id,
+        answer_text: rawAns,
+        selected_option: isMcq ? rawAns : null,
+        written_answer: isMcq ? null : rawAns,
+        flagged: Boolean(attemptState.flagged[q.id])
+      };
+    });
+
+    let backendResp = null;
+    try {
+      if (attemptState.attemptId) {
+        backendResp = await submitStudentAttempt(attemptState.attemptId, { answers: answersPayload });
+      } else if (assignedPaper?.id) {
+        backendResp = await submitStudentAssessmentByPaper(assignedPaper.id, { answers: answersPayload });
+      }
+    } catch {
+      // Keep local submission state even if backend is temporarily offline
+    }
+
+    const submittedAtIso = backendResp?.submitted_at || new Date().toISOString();
+    const resolvedAttemptId = backendResp?.id || attemptState.attemptId || `ATT_LOCAL_${Date.now()}`;
+
+    const submissionRecord = buildSubmittedEvaluationPayload(
+      assignedPaper,
+      resolvedAttemptId,
+      attemptState.answers,
+      attemptState.flagged,
+      submittedAtIso
+    );
+    if (backendResp?.status === 'GRADED' && backendResp?.released) {
+      submissionRecord.status = 'FINALIZED';
+      submissionRecord.eval_status = 'FINALIZED';
+    }
+
+    saveSubmittedEvaluationLocal(submissionRecord);
+    submittedEvaluationsStore.update((list) => {
+      const idx = list.findIndex(
+        (s) =>
+          s.attempt_id === submissionRecord.attempt_id ||
+          (s.student_id === submissionRecord.student_id && s.paper_id === submissionRecord.paper_id)
+      );
+      if (idx >= 0) {
+        const copy = [...list];
+        copy[idx] = { ...copy[idx], ...submissionRecord };
+        return copy;
+      }
+      return [submissionRecord, ...list];
+    });
+    mergeEvaluationsIntoStore([submissionRecord]);
+
+    if (timerInterval) {
+      clearInterval(timerInterval);
+      timerInterval = null;
+    }
+    const next = { ...attemptState, attemptId: resolvedAttemptId, submitted: true, submittedAt: submittedAtIso };
     attemptState = next;
     saveToStorage(next);
   }
 
   function submitAttempt() {
-    const next = { ...attemptState, submitted: true };
-    attemptState = next;
-    saveToStorage(next);
-  }
-
-  function resetDemoAttempt() {
-    if (typeof window !== 'undefined') {
-      localStorage.removeItem(STORAGE_KEY);
-    }
-    attemptState = {
-      paperId: assignedPaper.id,
-      expiresAt: null,
-      answers: {},
-      flagged: {},
-      answerVersion: 0,
-      submitted: false
-    };
-    remainingSeconds = assignedPaper.durationSeconds;
-    currentIndex = 0;
-    view = 'dashboard';
+    finalizeSubmission(false);
   }
 
   function formatMMSS(totalSec) {
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
+    const safe = Math.max(0, Math.floor(Number(totalSec) || 0));
+    const hrs = Math.floor(safe / 3600);
+    const mins = Math.floor((safe % 3600) / 60);
+    const secs = safe % 60;
+    if (hrs > 0) {
+      return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
   }
 
@@ -450,13 +887,23 @@
       </div>
     </div>
 
+    <!-- Unattended Previous-Week Alert Banner -->
+    {#if previousPendingCount > 0}
+      <div class="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex items-center gap-3 text-amber-900 shadow-xs">
+        <AlertCircle class="w-5 h-5 text-amber-600 shrink-0" />
+        <p class="text-sm font-medium">
+          You have <strong>{previousPendingCount}</strong> unattended test(s) from a previous week. Complete your pending assessment(s) below.
+        </p>
+      </div>
+    {/if}
+
     <!-- Assigned Assessments with Separate Subject Selector -->
     <div class="space-y-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2">
           <BookOpenCheck class="w-5 h-5 text-indigo-600" />
           <h3 class="text-base font-semibold text-slate-900">
-            Assigned Assessments ({selectedStudent?.batch})
+            Active &amp; Pending Assessments ({activeAndPendingAssessments.length})
           </h3>
         </div>
         <div class="inline-flex rounded-lg border border-slate-200 bg-white p-1 shadow-xs">
@@ -480,57 +927,102 @@
         </div>
       </div>
 
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {#each filteredAssessments as paper (paper.id)}
-          {@const isSci = paper.subject === 'Science'}
-          {@const isCurrent = attemptState.paperId === paper.id}
-          {@const durMins = paper.durationMinutes || Math.round((paper.durationSeconds || 1800) / 60)}
-          <div class="bg-white rounded-xl border shadow-sm p-5 flex flex-col justify-between gap-4 {isSci ? 'border-emerald-200/90' : 'border-indigo-200/90'}">
-            <div class="space-y-2">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full {isSci
-                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                  : 'bg-indigo-100 text-indigo-800 border border-indigo-200'}">
-                  {paper.subject}
-                </span>
-                <span class="text-[11px] font-mono text-slate-500">{paper.id}</span>
+      {#if activeAndPendingAssessments.length === 0}
+        <div class="bg-white rounded-xl border border-slate-200 p-5 text-center text-xs text-slate-500">
+          No active or pending tests in this subject right now.
+        </div>
+      {:else}
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {#each activeAndPendingAssessments as paper (paper.id)}
+            {@const isSci = paper.subject === 'Science'}
+            {@const durMins = computeEffectiveDurationMinutes(paper)}
+            <div class="bg-white rounded-xl border shadow-sm p-5 flex flex-col justify-between gap-4 {paper.isPreviousPending ? 'border-amber-300 ring-1 ring-amber-200/70' : isSci ? 'border-emerald-200/90' : 'border-indigo-200/90'}">
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full {isSci
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                      : 'bg-indigo-100 text-indigo-800 border border-indigo-200'}">
+                      {paper.subject}
+                    </span>
+                    {#if paper.isPreviousPending}
+                      <span class="text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                        Pending &bull; Previous Week
+                      </span>
+                    {/if}
+                  </div>
+                  <span class="text-[11px] font-mono text-slate-500">{paper.id}</span>
+                </div>
+                <h4 class="text-base font-bold text-slate-900">{paper.title}</h4>
+                <p class="text-xs text-slate-600 font-medium">
+                  {paper.questions?.length || 0} Questions &bull; {paper.totalMarks} Marks &bull; {durMins} Minutes
+                </p>
               </div>
-              <h4 class="text-base font-bold text-slate-900">{paper.title}</h4>
-              <p class="text-xs text-slate-600 font-medium">
-                {paper.questions?.length || 0} Questions &bull; {paper.totalMarks} Marks &bull; {durMins} Minutes
-              </p>
-            </div>
 
-            <div class="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
-              <span class="text-xs font-semibold {isCurrent && attemptState.submitted
-                ? 'text-emerald-700'
-                : isCurrent && attemptState.expiresAt
-                  ? 'text-amber-700'
-                  : 'text-slate-500'}">
-                {isCurrent && attemptState.submitted
-                  ? 'Submitted'
-                  : isCurrent && attemptState.expiresAt
-                    ? 'In Progress'
-                    : 'Not Started'}
-              </span>
-              <button
-                type="button"
-                onclick={() => startOrResumeTest(paper)}
-                class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white shadow-xs transition-colors cursor-pointer {isSci
-                  ? 'bg-emerald-600 hover:bg-emerald-700'
-                  : 'bg-indigo-600 hover:bg-indigo-700'}"
-              >
-                <Play class="w-3.5 h-3.5" />
-                {isCurrent && attemptState.expiresAt && !attemptState.submitted
-                  ? 'Resume Attempt'
-                  : isCurrent && attemptState.submitted
-                    ? 'View Attempt'
-                    : 'Start Test'}
-              </button>
+              <div class="flex items-center justify-between gap-2 pt-3 border-t border-slate-100">
+                <span class="text-xs font-semibold {paper.attemptStatus === 'IN_PROGRESS' ? 'text-amber-700' : 'text-slate-500'}">
+                  {paper.attemptStatus === 'IN_PROGRESS' ? 'In Progress' : 'Not Started'}
+                </span>
+                <button
+                  type="button"
+                  onclick={() => startOrResumeTest(paper)}
+                  class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white shadow-xs transition-colors cursor-pointer {paper.isPreviousPending
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : isSci
+                      ? 'bg-emerald-600 hover:bg-emerald-700'
+                      : 'bg-indigo-600 hover:bg-indigo-700'}"
+                >
+                  <Play class="w-3.5 h-3.5" />
+                  {paper.attemptStatus === 'IN_PROGRESS'
+                    ? 'Resume Attempt'
+                    : paper.isPreviousPending
+                      ? 'Start Pending Test'
+                      : 'Start Test'}
+                </button>
+              </div>
             </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if completedAssessments.length > 0}
+        <div class="pt-2 space-y-3">
+          <h4 class="text-sm font-semibold text-slate-700">
+            Completed &amp; Graded History ({completedAssessments.length})
+          </h4>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {#each completedAssessments as paper (paper.id)}
+              {@const isFinal = paper.attemptStatus === 'FINALIZED'}
+              {@const durMins = computeEffectiveDurationMinutes(paper)}
+              <div class="bg-slate-50 rounded-xl border border-slate-200 p-4 flex flex-col justify-between gap-3">
+                <div class="space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-bold px-2 py-0.5 rounded-full {isFinal
+                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                      : 'bg-blue-100 text-blue-800 border border-blue-200'}">
+                      {isFinal ? 'Graded & Finalized' : 'Submitted'}
+                    </span>
+                    <span class="text-[11px] font-mono text-slate-500">{paper.id}</span>
+                  </div>
+                  <h5 class="text-sm font-bold text-slate-800">{paper.title}</h5>
+                  <p class="text-xs text-slate-500">
+                    {paper.subject} &bull; {paper.totalMarks} Marks &bull; {durMins} Minutes
+                  </p>
+                </div>
+                <div class="flex justify-end">
+                  <button
+                    type="button"
+                    onclick={() => openEvaluatedSheet(paper)}
+                    class="px-3 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    {isFinal ? 'View Graded Result' : 'View Responses'}
+                  </button>
+                </div>
+              </div>
+            {/each}
           </div>
-        {/each}
-      </div>
+        </div>
+      {/if}
     </div>
 
     <!-- Subject Filter + Mastery Chart + Topic Evidence Summary -->
@@ -679,30 +1171,59 @@
                     </div>
                   {/if}
 
-                  <div class="space-y-2.5">
-                    {#each stuAttempt.items as item, qIdx (item.qId)}
-                      <div class="p-3 rounded-lg border border-slate-200 text-xs space-y-1.5">
+                  <div class="space-y-3">
+                    {#each stuAttempt.items as rawItem, qIdx (rawItem.qId || rawItem.question_id)}
+                      {@const item = buildQuestionMeta(rawItem)}
+                      {@const sBadge = scoreBadgeMeta(item.awarded_marks, item.max_marks)}
+                      {@const isWritten = item.question_type === 'SHORT' || item.question_type === 'LONG'}
+                      {@const needsSolution = item.awarded_marks !== null && item.awarded_marks < item.max_marks}
+                      <div class="p-4 rounded-xl border border-slate-200 text-xs space-y-2.5 bg-white">
                         <div class="flex flex-wrap items-center justify-between gap-2">
-                          <div class="flex items-center gap-2">
-                            <span class="font-bold text-slate-800">Q{qIdx + 1} ({item.qId})</span>
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="font-bold text-slate-800">Q{qIdx + 1} ({item.question_id})</span>
                             <span class="text-indigo-700 font-medium bg-indigo-50 px-2 py-0.5 rounded">{item.topic}</span>
-                            <span class="text-slate-500">{item.type}</span>
+                            <span class="text-slate-500">{item.question_type}</span>
                           </div>
-                          <span class="font-bold px-2 py-0.5 rounded {item.awardedMarks === item.maxMarks
-                            ? 'bg-emerald-100 text-emerald-700'
-                            : item.awardedMarks === 0
-                              ? 'bg-rose-100 text-rose-700'
-                              : 'bg-amber-100 text-amber-700'}">
-                            {item.awardedMarks} / {item.maxMarks} marks
+                          <span class="font-bold px-2.5 py-0.5 rounded-full border {sBadge.cls}">
+                            {sBadge.label}
                           </span>
                         </div>
-                        <p class="text-slate-900 font-medium">{item.prompt}</p>
-                        <div class="text-slate-600 bg-slate-50 p-2 rounded border border-slate-100">
-                          <span class="font-semibold text-slate-700">Typed Answer:</span> {item.typedAnswer}
+
+                        <p class="text-slate-900 font-semibold text-sm">{item.question_text}</p>
+
+                        <div class="text-slate-700 bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                          <span class="font-semibold text-slate-700">Typed Answer:</span>
+                          <pre class="whitespace-pre-wrap font-sans mt-0.5">{item.student_answer || '(No answer submitted)'}</pre>
                         </div>
-                        <div class="text-slate-700 bg-indigo-50/40 p-2 rounded border border-indigo-100">
-                          <span class="font-semibold text-indigo-800">Step Feedback:</span> {item.stepFeedback}
+
+                        {#if needsSolution}
+                          <div class="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1.5">
+                            <p class="font-bold text-emerald-800">Correct Answer &amp; Step-by-Step Solution</p>
+                            <p><strong>Correct Answer:</strong> {item.correct_answer || 'Refer to CBSE marking scheme below.'}</p>
+                            {#if item.model_solution || item.marking_scheme.length > 0}
+                              <div>
+                                <p class="font-semibold text-emerald-900">CBSE Step-by-Step Solution:</p>
+                                <pre class="whitespace-pre-wrap font-sans text-emerald-900 mt-0.5">{item.model_solution || item.marking_scheme.join('\n')}</pre>
+                              </div>
+                            {/if}
+                          </div>
+                        {/if}
+
+                        <div class="text-slate-700 bg-indigo-50/40 p-2.5 rounded-lg border border-indigo-100">
+                          <span class="font-semibold text-indigo-800">Step Feedback:</span> {item.step_feedback}
                         </div>
+
+                        {#if isWritten && item.improvement_suggestion}
+                          <div class="p-3 rounded-lg bg-purple-50/70 border border-purple-200 text-purple-950 space-y-1">
+                            <p class="font-bold text-purple-800">Written Answer Suggestion</p>
+                            <p class="leading-relaxed">{item.improvement_suggestion}</p>
+                            {#if needsSolution && item.marking_scheme.length > 0}
+                              <p class="text-[11px] text-purple-800 pt-1">
+                                <strong>Key CBSE steps for full {item.max_marks} marks:</strong> {item.marking_scheme.join(' • ')}
+                              </p>
+                            {/if}
+                          </div>
+                        {/if}
                       </div>
                     {/each}
                   </div>
@@ -761,6 +1282,102 @@
     </div>
     {/if}
   </div>
+{:else if view === 'result'}
+  <!-- EVALUATED ANSWER SHEET VIEW -->
+  <div class="space-y-6">
+    <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-5 flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h2 class="text-lg font-bold text-slate-900">
+          {evaluatedResult?.paper_title || 'Evaluated Answer Sheet'}
+        </h2>
+        <p class="text-xs text-slate-500 mt-0.5">
+          {evaluatedResult?.subject || ''} &bull; {evaluatedResult?.paper_id || ''} &bull;
+          {evaluatedResult?.eval_status === 'FINALIZED' ? 'Graded & Finalized' : 'Submitted / Pending Final Release'}
+        </p>
+      </div>
+      <div class="flex items-center gap-3">
+        {#if evaluatedResult}
+          <span class="px-3.5 py-1.5 rounded-lg bg-slate-900 text-white text-sm font-bold">
+            Score: {evaluatedResult.total_awarded} / {evaluatedResult.total_possible} Marks
+          </span>
+        {/if}
+        <button
+          type="button"
+          onclick={() => (view = 'dashboard')}
+          class="text-sm text-slate-600 hover:text-slate-900 px-3 py-2 rounded-lg border border-slate-200 cursor-pointer"
+        >
+          Back to Dashboard
+        </button>
+      </div>
+    </div>
+
+    {#if isLoadingResult}
+      <div class="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+        Loading evaluated answer sheet...
+      </div>
+    {:else if evaluatedResult && evaluatedResult.questions?.length > 0}
+      <div class="space-y-4">
+        {#each evaluatedResult.questions as rawQ, qIdx (rawQ.question_id)}
+          {@const q = buildQuestionMeta(rawQ)}
+          {@const badge = scoreBadgeMeta(q.awarded_marks, q.max_marks)}
+          {@const isWritten = q.question_type === 'SHORT' || q.question_type === 'LONG'}
+          {@const needsSolution = q.awarded_marks !== null && q.awarded_marks < q.max_marks}
+          <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-3 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-bold bg-slate-100 text-slate-800 px-2 py-0.5 rounded">Q{qIdx + 1} ({q.question_id})</span>
+                <span class="text-indigo-700 font-medium bg-indigo-50 px-2 py-0.5 rounded">{q.subject} &bull; {q.topic}</span>
+                <span class="text-slate-500">{q.question_type}</span>
+              </div>
+              <span class="font-bold px-2.5 py-1 rounded-full border {badge.cls}">
+                {badge.label}
+              </span>
+            </div>
+
+            <p class="text-sm font-semibold text-slate-900">{q.question_text}</p>
+
+            <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+              <p class="font-bold text-slate-700 mb-1">Typed Answer</p>
+              <pre class="whitespace-pre-wrap font-sans text-slate-800">{q.student_answer || '(No answer submitted)'}</pre>
+            </div>
+
+            {#if needsSolution}
+              <div class="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 space-y-1.5">
+                <p class="font-bold text-emerald-800">Correct Answer &amp; Step-by-Step Solution</p>
+                <p><strong>Correct Answer:</strong> {q.correct_answer || 'Refer to CBSE step solution below.'}</p>
+                {#if q.model_solution || q.marking_scheme.length > 0}
+                  <div>
+                    <p class="font-semibold text-emerald-900">CBSE Step-by-Step Solution:</p>
+                    <pre class="whitespace-pre-wrap font-sans text-emerald-900 mt-0.5">{q.model_solution || q.marking_scheme.join('\n')}</pre>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <div class="p-3 rounded-lg bg-indigo-50/40 border border-indigo-100 text-slate-800">
+              <span class="font-bold text-indigo-900">Step Feedback:</span> {q.step_feedback}
+            </div>
+
+            {#if isWritten && q.improvement_suggestion}
+              <div class="p-3.5 rounded-lg bg-purple-50/70 border border-purple-200 text-purple-950 space-y-1">
+                <p class="font-bold text-purple-800">Written Answer Suggestion</p>
+                <p class="leading-relaxed">{q.improvement_suggestion}</p>
+                {#if needsSolution && q.marking_scheme.length > 0}
+                  <p class="text-[11px] text-purple-800 pt-1">
+                    <strong>Key CBSE steps for full {q.max_marks} marks:</strong> {q.marking_scheme.join(' • ')}
+                  </p>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <div class="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+        No evaluated responses available yet for this assessment.
+      </div>
+    {/if}
+  </div>
 {:else}
   <!-- TIMED EXAM RUNNER VIEW -->
   <div class="space-y-6">
@@ -770,15 +1387,17 @@
         <h2 class="text-base font-bold text-slate-900">{assignedPaper.title}</h2>
         <p class="text-xs text-slate-500">
           Question {currentIndex + 1} of {assignedPaper.questions.length} &bull;
-          <span class="text-emerald-600 font-medium">Saved (v{attemptState.answerVersion})</span>
+          <span class="text-emerald-600 font-medium">Saved</span>
         </p>
       </div>
 
       <div class="flex items-center gap-3">
         <div
-          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-mono text-sm font-bold {remainingSeconds < 300
-            ? 'bg-rose-100 text-rose-700'
-            : 'bg-slate-100 text-slate-800'}"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-mono text-sm font-bold {remainingSeconds < 60
+            ? 'bg-rose-100 text-rose-700 border border-rose-300 animate-pulse'
+            : remainingSeconds < 300
+              ? 'bg-amber-100 text-amber-800 border border-amber-300'
+              : 'bg-slate-100 text-slate-800'}"
         >
           <Clock class="w-4 h-4" />
           {formatMMSS(remainingSeconds)}
@@ -790,16 +1409,7 @@
             onclick={submitAttempt}
             class="bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer"
           >
-            Submit Attempt
-          </button>
-        {:else}
-          <button
-            type="button"
-            onclick={resetDemoAttempt}
-            class="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-900 text-white text-sm font-medium px-4 py-2 rounded-lg cursor-pointer"
-          >
-            <RotateCcw class="w-4 h-4" />
-            Reset Demo Attempt
+            Submit Assessment
           </button>
         {/if}
 
@@ -817,9 +1427,9 @@
       <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-5 flex items-center gap-3 text-emerald-900">
         <CheckCircle2 class="w-6 h-6 text-emerald-600 shrink-0" />
         <div>
-          <p class="font-semibold text-sm">Attempt Submitted Successfully (v{attemptState.answerVersion})</p>
+          <p class="font-semibold text-sm">Assessment Submitted — Objective MCQs auto-scored; written responses queued for teacher evaluation</p>
           <p class="text-xs text-emerald-700 mt-0.5">
-            Objective MCQs are auto-scored; typed written responses are queued for teacher marking. Use "Reset Demo Attempt" to test again.
+            Your answers are now locked in read-only review mode.
           </p>
         </div>
       </div>
