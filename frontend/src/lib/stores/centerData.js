@@ -253,8 +253,73 @@ export function mergeStudentsIntoUsers(incomingStudents) {
   if (!Array.isArray(incomingStudents) || incomingStudents.length === 0) return;
   usersStore.update((current) => mergeRosterStudents(current, incomingStudents));
 }
+export function normalizeQuestionRecord(q) {
+  if (!q) return null;
+  const rawStatus = String(q.status || 'APPROVED').toUpperCase();
+  const status = rawStatus === 'PENDING' ? 'PENDING' : 'APPROVED';
+  const rawSource = String(q.source || 'manual').toLowerCase();
+  const source = rawSource === 'ai_syllabus' ? 'ai_syllabus' : 'manual';
+  const scheme = Array.isArray(q.markingScheme)
+    ? q.markingScheme
+    : Array.isArray(q.marking_scheme)
+      ? q.marking_scheme
+      : Array.isArray(q.rubric)
+        ? q.rubric.map((r) => ({ step: r.criterion || r.step || 'Step', marks: Number(r.marks) || 0 }))
+        : [];
+  return {
+    ...q,
+    id: q.id,
+    subject: q.subject || 'Mathematics',
+    chapter: q.chapter || q.topic || 'General',
+    topic: q.topic || 'General',
+    type: String(q.type || 'SHORT').toUpperCase(),
+    marks: Math.max(1, Math.min(20, Math.round(Number(q.marks) || 1))),
+    difficulty: q.difficulty || 'Medium',
+    status,
+    source,
+    isCoreTopic: Boolean(q.isCoreTopic ?? q.is_core_topic ?? false),
+    prompt: q.prompt || '',
+    options: Array.isArray(q.options) ? q.options : [],
+    answerKey: q.answerKey ?? q.answer_key ?? '',
+    markingScheme: scheme
+  };
+}
+
+export function mergeQuestionsIntoStore(incoming) {
+  if (!Array.isArray(incoming) || incoming.length === 0) return;
+  questionsStore.update((current) => {
+    const byId = new Map();
+    const order = [];
+    // Put newly synced incoming items first when not present, keeping backend authoritative
+    for (const raw of current || []) {
+      const q = normalizeQuestionRecord(raw);
+      if (!q?.id) continue;
+      byId.set(q.id, q);
+      order.push(q.id);
+    }
+    const newIds = [];
+    for (const raw of incoming) {
+      const q = normalizeQuestionRecord(raw);
+      if (!q?.id) continue;
+      if (byId.has(q.id)) {
+        const existing = byId.get(q.id);
+        byId.set(q.id, {
+          ...existing,
+          ...q,
+          source: q.source || existing.source || 'manual',
+          isCoreTopic: q.isCoreTopic || existing.isCoreTopic || false
+        });
+      } else {
+        byId.set(q.id, q);
+        newIds.push(q.id);
+      }
+    }
+    return [...newIds.reverse(), ...order].map((id) => byId.get(id)).filter(Boolean);
+  });
+}
+
 export const auditLogStore = writable(structuredClone(INITIAL_AUDIT_LOG));
-export const questionsStore = writable(loadQuestions());
+export const questionsStore = writable(loadQuestions().map((q) => normalizeQuestionRecord(q)));
 export const topicNotesStore = writable(structuredClone(INITIAL_TOPIC_NOTES));
 export const completedTestsStore = writable(structuredClone(COMPLETED_BATCH_TESTS));
 export const activePapersStore = writable(structuredClone(ACTIVE_PAPERS_BY_BATCH));

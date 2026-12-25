@@ -792,3 +792,108 @@ def test_14_custom_question_marks_and_overrides():
                 db.commit()
             finally:
                 db.close()
+
+
+def test_15_unified_question_bank_and_ai_syllabus():
+    from app.models import Question
+
+    with TestClient(app) as c:
+        t_tok = c.post("/api/v1/auth/login", json={"login_id": "Meer198814", "password": "MEer14"}).json()["access_token"]
+        t_headers = {"Authorization": f"Bearer {t_tok}"}
+
+        created_ids = []
+        try:
+            # 1. Create manual question directly as APPROVED with is_core_topic=True
+            m_res = c.post(
+                "/api/v1/teacher/questions",
+                headers=t_headers,
+                json={
+                    "subject": "Mathematics",
+                    "chapter": "Quadratic Equations",
+                    "topic": "Quadratic Equations",
+                    "type": "SHORT",
+                    "marks": 2,
+                    "difficulty": "Medium",
+                    "prompt": "Find the discriminant of x^2 - 4x + 4 = 0.",
+                    "answer_key": "0",
+                    "marking_scheme": [{"step": "D = b^2 - 4ac", "marks": 1.0}, {"step": "D = 0", "marks": 1.0}],
+                    "status": "APPROVED",
+                    "source": "manual",
+                    "is_core_topic": True,
+                },
+            )
+            assert m_res.status_code == 200, m_res.text
+            m_q = m_res.json()
+            created_ids.append(m_q["id"])
+            assert m_q["source"] == "manual"
+            assert m_q["status"] == "APPROVED"
+            assert m_q["is_core_topic"] is True
+
+            # 2. Extract syllabus from pasted text via /syllabus-plan alias
+            s_res = c.post(
+                "/api/v1/ai/syllabus-plan",
+                headers=t_headers,
+                data={
+                    "subject": "Mathematics",
+                    "syllabus_text": "1. Trigonometry: Sine Ratio, Trigonometric Identities",
+                },
+            )
+            assert s_res.status_code == 200, s_res.text
+            chapters = s_res.json()["chapters"]
+            assert len(chapters) >= 1
+            assert any("Trigonometry" in ch["name"] for ch in chapters)
+
+            # 3. Generate AI syllabus questions saved to bank as PENDING with source='ai_syllabus'
+            g_res = c.post(
+                "/api/v1/ai/questions/generate",
+                headers=t_headers,
+                json={
+                    "subject": "Mathematics",
+                    "chapter": "1. Trigonometry",
+                    "topic": "Sine Ratio",
+                    "count": 2,
+                    "marks": 5,
+                    "difficulty": "Hard",
+                    "question_types": ["LONG"],
+                    "source": "ai_syllabus",
+                    "is_core_topic": False,
+                    "save_to_bank": True,
+                },
+            )
+            assert g_res.status_code == 200, g_res.text
+            ai_qs = g_res.json()["questions"]
+            assert len(ai_qs) == 2
+            for aq in ai_qs:
+                created_ids.append(aq["id"])
+                assert aq["source"] == "ai_syllabus"
+                assert aq["status"] == "PENDING"
+                assert aq["marks"] == 5
+
+            # 4. Approve all pending AI syllabus questions via approve-all endpoint
+            ai_ids = [aq["id"] for aq in ai_qs]
+            ap_res = c.post(
+                "/api/v1/teacher/questions/approve-all",
+                headers=t_headers,
+                json={"question_ids": ai_ids, "source": "ai_syllabus"},
+            )
+            assert ap_res.status_code == 200, ap_res.text
+            assert ap_res.json()["approved_count"] == 2
+
+            listed = c.get("/api/v1/teacher/questions", headers=t_headers).json()
+            by_id = {q["id"]: q for q in listed}
+            for qid in ai_ids:
+                assert by_id[qid]["status"] == "APPROVED"
+                assert by_id[qid]["source"] == "ai_syllabus"
+
+            # 5. Delete newly created test question
+            del_res = c.delete(f"/api/v1/teacher/questions/{ai_ids[0]}", headers=t_headers)
+            assert del_res.status_code == 200, del_res.text
+            created_ids.remove(ai_ids[0])
+        finally:
+            if created_ids:
+                db = SessionLocal()
+                try:
+                    db.query(Question).filter(Question.id.in_(created_ids)).delete(synchronize_session=False)
+                    db.commit()
+                finally:
+                    db.close()

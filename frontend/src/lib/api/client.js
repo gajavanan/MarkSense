@@ -212,7 +212,7 @@ export function validatePaperAgainstBlueprint(selectedQuestions, blueprint) {
   const coreLabel = blueprint.coreTopicLabel || 'Core Weight';
 
   const coreMarks = questions
-    .filter((q) => coreTopics.includes(q.topic))
+    .filter((q) => Boolean(q.isCoreTopic ?? q.is_core_topic) || coreTopics.includes(q.topic))
     .reduce((sum, q) => sum + Number(q.marks || 0), 0);
   const corePercent = totalMarks > 0 ? Math.round((coreMarks / totalMarks) * 100) : 0;
 
@@ -246,8 +246,33 @@ export async function getTeacherStudents() {
   return res.data;
 }
 
+export async function getTeacherQuestions() {
+  const res = await apiClient.get('/teacher/questions');
+  return res.data;
+}
+
+export async function createTeacherQuestion(payload) {
+  const res = await apiClient.post('/teacher/questions', payload);
+  return res.data;
+}
+
 export async function updateTeacherQuestion(questionId, patch) {
   const res = await apiClient.patch(`/teacher/questions/${questionId}`, patch);
+  return res.data;
+}
+
+export async function approveTeacherQuestion(questionId) {
+  const res = await apiClient.patch(`/teacher/questions/${questionId}/approve`);
+  return res.data;
+}
+
+export async function approveAllTeacherQuestions(payload = {}) {
+  const res = await apiClient.post('/teacher/questions/approve-all', payload);
+  return res.data;
+}
+
+export async function deleteTeacherQuestion(questionId) {
+  const res = await apiClient.delete(`/teacher/questions/${questionId}`);
   return res.data;
 }
 

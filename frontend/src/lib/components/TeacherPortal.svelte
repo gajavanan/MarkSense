@@ -8,8 +8,12 @@
     publishedPapersStore,
     usersStore,
     mergeStudentsIntoUsers,
+    mergeQuestionsIntoStore,
+    normalizeQuestionRecord,
     scaleMarkingScheme
   } from '$lib/stores/centerData';
+  import { syllabusStore } from '$lib/stores/aiStores';
+  import { MOCK_SYLLABUS_DATA } from '$lib/data/aiMockData';
   import {
     selectedStudentId,
     requestedTeacherTab,
@@ -29,7 +33,14 @@
     getTeacherPapers,
     getTeacherStudents,
     getTeacherEvaluations,
-    updateTeacherQuestion
+    getTeacherQuestions,
+    createTeacherQuestion,
+    updateTeacherQuestion,
+    approveTeacherQuestion,
+    approveAllTeacherQuestions,
+    deleteTeacherQuestion,
+    extractSyllabusAi,
+    generateQuestionsAi
   } from '$lib/api/client';
   import { downloadQuestionPaperPdf, downloadAnswerKeyPdf } from '$lib/utils/pdfExport';
   import {
@@ -41,30 +52,35 @@
     Sparkles,
     Search,
     StickyNote,
-    ListChecks
+    ListChecks,
+    UploadCloud,
+    Trash2,
+    Loader2
   } from 'lucide-svelte';
-  import SyllabusGenerator from '$lib/components/ai/SyllabusGenerator.svelte';
-  import AIQuestionGenerator from '$lib/components/ai/AIQuestionGenerator.svelte';
   import SmartPaperGenerator from '$lib/components/ai/SmartPaperGenerator.svelte';
   import TeacherInsightsDashboard from '$lib/components/ai/TeacherInsightsDashboard.svelte';
   import EvaluationPanel from '$lib/components/EvaluationPanel.svelte';
 
-  let activeTab = $state('bank'); // 'bank' | 'blueprint' | 'practice' | 'notes' | 'ai_syllabus' | 'ai_paper' | 'ai_insights' | 'evaluation'
-  let showQuestionGen = $state(false);
+  let activeTab = $state('bank'); // 'bank' | 'blueprint' | 'practice' | 'notes' | 'ai_paper' | 'ai_insights' | 'evaluation'
+  let creationMode = $state('manual'); // 'manual' | 'ai_syllabus'
   let teacherPapers = $state([]);
   let expandedPendingPaperId = $state(null);
 
   onMount(async () => {
     try {
-      const [stuRes, evalRes] = await Promise.allSettled([
+      const [stuRes, evalRes, qRes] = await Promise.allSettled([
         getTeacherStudents(),
-        getTeacherEvaluations()
+        getTeacherEvaluations(),
+        getTeacherQuestions()
       ]);
       if (stuRes.status === 'fulfilled' && Array.isArray(stuRes.value)) {
         mergeStudentsIntoUsers(stuRes.value);
       }
       if (evalRes.status === 'fulfilled' && Array.isArray(evalRes.value)) {
         mergeEvaluationsIntoStore(evalRes.value);
+      }
+      if (qRes.status === 'fulfilled' && Array.isArray(qRes.value)) {
+        mergeQuestionsIntoStore(qRes.value);
       }
     } catch {
       // Offline fallback already loaded from centerData & evaluationStore
@@ -73,7 +89,14 @@
 
   $effect(() => {
     if ($requestedTeacherTab) {
-      activeTab = $requestedTeacherTab === 'marking' ? 'evaluation' : $requestedTeacherTab;
+      if ($requestedTeacherTab === 'marking') {
+        activeTab = 'evaluation';
+      } else if ($requestedTeacherTab === 'ai_syllabus') {
+        activeTab = 'bank';
+        creationMode = 'ai_syllabus';
+      } else {
+        activeTab = $requestedTeacherTab;
+      }
       requestedTeacherTab.set(null);
     }
   });
@@ -119,28 +142,62 @@
     }
   });
 
-  // ----------------- TAB 1: QUESTION BANK & APPROVAL -----------------
+  // ----------------- TAB 1: UNIFIED QUESTION BANK & AI SYLLABUS -----------------
   let qbSubjectFilter = $state('All'); // 'All' | 'Mathematics' | 'Science'
   let qbTopicFilter = $state('All');
-  let qbStatusFilter = $state('All'); // 'All' | 'APPROVED' | 'PENDING'
+  let qbListFilter = $state('All'); // 'All' | 'PENDING' | 'APPROVED' | 'manual' | 'ai_syllabus'
   let qbSearch = $state('');
   let qbPage = $state(1);
+  let qbNotice = $state('');
+  let qbNoticeType = $state('success'); // 'success' | 'error'
   const PAGE_SIZE = 15;
+
+  function showQbNotice(msg, type = 'success') {
+    qbNotice = msg;
+    qbNoticeType = type;
+  }
+
+  let extractedTopicsList = $derived.by(() => {
+    const subj = $syllabusStore?.subject || 'Mathematics';
+    const items = [];
+    for (const ch of $syllabusStore?.chapters || []) {
+      for (const t of ch.topics || []) {
+        items.push({ subject: subj, chapter: ch.name, topic: t, isCore: Boolean(ch.is_core) });
+      }
+    }
+    return items;
+  });
+
+  let mergedAllTopics = $derived.by(() => {
+    const seen = new Set();
+    const out = [];
+    for (const t of [...extractedTopicsList, ...ALL_TOPICS]) {
+      const k = `${t.subject}::${t.topic}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(t);
+    }
+    return out;
+  });
 
   let availableTopicsForFilter = $derived(
     qbSubjectFilter === 'All'
-      ? ALL_TOPICS
-      : ALL_TOPICS.filter((t) => t.subject === qbSubjectFilter)
+      ? mergedAllTopics
+      : mergedAllTopics.filter((t) => t.subject === qbSubjectFilter)
   );
 
   let filteredQuestions = $derived(
     $questionsStore.filter((q) => {
       if (qbSubjectFilter !== 'All' && q.subject !== qbSubjectFilter) return false;
       if (qbTopicFilter !== 'All' && q.topic !== qbTopicFilter) return false;
-      if (qbStatusFilter !== 'All' && q.status !== qbStatusFilter) return false;
+      const src = q.source || 'manual';
+      if (qbListFilter === 'PENDING' && q.status !== 'PENDING') return false;
+      if (qbListFilter === 'APPROVED' && q.status !== 'APPROVED') return false;
+      if (qbListFilter === 'manual' && src !== 'manual') return false;
+      if (qbListFilter === 'ai_syllabus' && src !== 'ai_syllabus') return false;
       const term = qbSearch.trim().toLowerCase();
       if (term) {
-        const hay = `${q.id} ${q.topic} ${q.chapter} ${q.prompt} ${q.subject}`.toLowerCase();
+        const hay = `${q.id} ${q.topic} ${q.chapter} ${q.prompt} ${q.subject} ${src}`.toLowerCase();
         if (!hay.includes(term)) return false;
       }
       return true;
@@ -155,33 +212,37 @@
 
   let pendingCount = $derived($questionsStore.filter((q) => q.status === 'PENDING').length);
   let approvedCount = $derived($questionsStore.filter((q) => q.status === 'APPROVED').length);
+  let manualCount = $derived($questionsStore.filter((q) => (q.source || 'manual') === 'manual').length);
+  let aiSyllabusCount = $derived($questionsStore.filter((q) => q.source === 'ai_syllabus').length);
 
-  // Import New Question Form
+  // Mode A: Manual Question Form
   let newSubject = $state('Mathematics');
   let newTopic = $state('Factorisation');
+  let newIsCoreTopic = $state(false);
   let newType = $state('SHORT');
   let newMarks = $state(2);
   let newDifficulty = $state('Medium');
+  let newStatus = $state('APPROVED');
   let newPrompt = $state('');
   let newAnswerKey = $state('');
   let newRubricText = $state('Formula / setup identified (1m)\nFinal calculation & unit (1m)');
 
-  let importTopics = $derived(ALL_TOPICS.filter((t) => t.subject === newSubject));
+  let importTopics = $derived(mergedAllTopics.filter((t) => t.subject === newSubject));
 
   function onNewSubjectChange() {
-    const first = ALL_TOPICS.find((t) => t.subject === newSubject);
+    const first = mergedAllTopics.find((t) => t.subject === newSubject);
     if (first) newTopic = first.topic;
   }
 
-  function importQuestion(e) {
+  async function importQuestion(e) {
     e.preventDefault();
     if (!newPrompt.trim()) return;
-    const topicMeta = ALL_TOPICS.find((t) => t.topic === newTopic) || {
+    const topicMeta = mergedAllTopics.find((t) => t.topic === newTopic && t.subject === newSubject) || {
       chapter: newTopic,
       subject: newSubject
     };
     const clampedMarks = Math.max(1, Math.min(20, Math.round(Number(newMarks) || 1)));
-    const nextNum = $questionsStore.length + 1;
+    const tempId = `Q_${Date.now()}`;
     const rawSteps = newRubricText
       .split('\n')
       .map((line) => line.trim())
@@ -191,9 +252,11 @@
         marks: clampedMarks
       }));
     const parsedSteps = scaleMarkingScheme(rawSteps, clampedMarks);
+    const options = newType === 'MCQ' ? ['(A) Option A', '(B) Option B', '(C) Option C', '(D) Option D'] : [];
+    const ansKey = newAnswerKey.trim() || 'Marking guide provided in rubric.';
 
-    const q = {
-      id: `Q${String(nextNum).padStart(3, '0')}`,
+    let savedQ = normalizeQuestionRecord({
+      id: tempId,
       board: 'CBSE',
       classLevel: 'Class 10',
       subject: newSubject,
@@ -203,22 +266,290 @@
       difficulty: newDifficulty,
       type: newType,
       prompt: newPrompt.trim(),
-      options: newType === 'MCQ' ? ['Option A', 'Option B', 'Option C', 'Option D'] : [],
-      answerKey: newAnswerKey.trim() || 'Marking guide provided in rubric.',
+      options,
+      answerKey: ansKey,
       markingScheme: parsedSteps,
-      status: 'PENDING'
-    };
+      status: newStatus,
+      source: 'manual',
+      isCoreTopic: newIsCoreTopic
+    });
 
-    questionsStore.update((list) => [q, ...list]);
+    try {
+      const apiRes = await createTeacherQuestion({
+        subject: newSubject,
+        chapter: topicMeta.chapter,
+        topic: newTopic,
+        type: newType,
+        marks: clampedMarks,
+        difficulty: newDifficulty,
+        prompt: newPrompt.trim(),
+        options: newType === 'MCQ' ? options : null,
+        answer_key: ansKey,
+        marking_scheme: parsedSteps,
+        status: newStatus,
+        source: 'manual',
+        is_core_topic: newIsCoreTopic
+      });
+      if (apiRes?.id) savedQ = normalizeQuestionRecord(apiRes);
+    } catch {
+      // Saved locally in questionsStore / localStorage when offline
+    }
+
+    questionsStore.update((list) => [savedQ, ...list.filter((item) => item.id !== savedQ.id)]);
     newPrompt = '';
     newAnswerKey = '';
     qbPage = 1;
+    showQbNotice(`Saved manual question ${savedQ.id} as ${savedQ.status} (${savedQ.marks}m).`);
+  }
+
+  // Mode B: AI Syllabus PDF Analyzer & Question Generator
+  let sylSubject = $state($syllabusStore.subject || 'Mathematics');
+  let sylFile = $state(null);
+  let sylFileName = $state('');
+  let sylPasteText = $state('');
+  let sylAnalyzing = $state(false);
+  let sylError = $state('');
+  let selectedAiTopicKeys = $state({});
+  let aiGenType = $state('SHORT');
+  let aiGenMarks = $state(2);
+  let aiGenDifficulty = $state('Medium');
+  let aiGenCountPerTopic = $state(1);
+  let aiGenIsCore = $state(false);
+  let aiGenerating = $state(false);
+
+  function onSylFileChange(e) {
+    sylError = '';
+    const f = e.target.files?.[0];
+    if (!f) return;
+    sylFile = f;
+    sylFileName = f.name;
+  }
+
+  function clearSylFile() {
+    sylFile = null;
+    sylFileName = '';
+  }
+
+  async function analyzeSyllabusInline() {
+    sylError = '';
+    if (!sylFile && !sylPasteText.trim()) {
+      sylError = 'Upload a syllabus PDF/document OR paste syllabus text before analyzing.';
+      return;
+    }
+    sylAnalyzing = true;
+    try {
+      const formData = new FormData();
+      if (sylFile) formData.append('file', sylFile);
+      if (sylPasteText.trim()) formData.append('syllabus_text', sylPasteText.trim());
+      formData.append('board', 'CBSE');
+      formData.append('class_name', 'Class 10');
+      formData.append('subject', sylSubject);
+      formData.append('academic_year', '2026-27');
+      formData.append('language', 'English');
+
+      const res = await extractSyllabusAi(formData);
+      const chapters =
+        Array.isArray(res?.chapters) && res.chapters.length > 0
+          ? res.chapters
+          : structuredClone(MOCK_SYLLABUS_DATA[sylSubject] || MOCK_SYLLABUS_DATA.Mathematics);
+
+      syllabusStore.set({
+        board: 'CBSE',
+        className: 'Class 10',
+        subject: sylSubject,
+        academicYear: '2026-27',
+        language: 'English',
+        approved: true,
+        chapters
+      });
+
+      const autoSel = {};
+      let added = 0;
+      for (const ch of chapters) {
+        for (const t of ch.topics || []) {
+          if (added < 3) {
+            autoSel[`${ch.name}::${t}`] = true;
+            added++;
+          }
+        }
+      }
+      selectedAiTopicKeys = autoSel;
+      showQbNotice(`Extracted ${chapters.length} chapter(s) from syllabus. Click topic pills below to generate questions.`);
+    } catch {
+      const chapters = structuredClone(MOCK_SYLLABUS_DATA[sylSubject] || MOCK_SYLLABUS_DATA.Mathematics);
+      syllabusStore.set({
+        board: 'CBSE',
+        className: 'Class 10',
+        subject: sylSubject,
+        academicYear: '2026-27',
+        language: 'English',
+        approved: true,
+        chapters
+      });
+      showQbNotice('Backend unreachable — loaded structured CBSE Class 10 syllabus fallback.', 'success');
+    } finally {
+      sylAnalyzing = false;
+    }
+  }
+
+  function toggleAiTopicPill(chapterName, topicName) {
+    const k = `${chapterName}::${topicName}`;
+    selectedAiTopicKeys = { ...selectedAiTopicKeys, [k]: !selectedAiTopicKeys[k] };
+  }
+
+  function selectAllAiTopics() {
+    const next = {};
+    for (const ch of $syllabusStore?.chapters || []) {
+      for (const t of ch.topics || []) {
+        next[`${ch.name}::${t}`] = true;
+      }
+    }
+    selectedAiTopicKeys = next;
+  }
+
+  function clearAiTopics() {
+    selectedAiTopicKeys = {};
+  }
+
+  let selectedAiTopicsList = $derived.by(() => {
+    const out = [];
+    for (const ch of $syllabusStore?.chapters || []) {
+      for (const t of ch.topics || []) {
+        const k = `${ch.name}::${t}`;
+        if (selectedAiTopicKeys[k]) {
+          out.push({ chapter: ch.name, topic: t, isCore: Boolean(ch.is_core) });
+        }
+      }
+    }
+    return out;
+  });
+
+  function onAiGenTypeChange() {
+    if (aiGenType === 'MCQ') aiGenMarks = 1;
+    else if (aiGenType === 'SHORT') aiGenMarks = 2;
+    else if (aiGenType === 'LONG') aiGenMarks = Math.max(4, Number(aiGenMarks) || 4);
+  }
+
+  async function generateQuestionsForSelectedTopics() {
+    sylError = '';
+    if (selectedAiTopicsList.length === 0) {
+      sylError = 'Select at least one extracted topic pill first.';
+      return;
+    }
+    const effMarks = Math.max(1, Math.min(20, Math.round(Number(aiGenMarks) || 2)));
+    const perTopic = Math.max(1, Math.min(5, Math.round(Number(aiGenCountPerTopic) || 1)));
+    const subjectForGen = $syllabusStore?.subject || sylSubject;
+    aiGenerating = true;
+    const createdBatch = [];
+
+    try {
+      for (const item of selectedAiTopicsList) {
+        try {
+          const res = await generateQuestionsAi({
+            subject: subjectForGen,
+            chapter: item.chapter,
+            topic: item.topic,
+            count: perTopic,
+            marks: effMarks,
+            difficulty: aiGenDifficulty,
+            question_types: [aiGenType],
+            source: 'ai_syllabus',
+            is_core_topic: aiGenIsCore || item.isCore,
+            save_to_bank: true
+          });
+          for (const gq of res?.questions || []) {
+            createdBatch.push(
+              normalizeQuestionRecord({
+                ...gq,
+                status: 'PENDING',
+                source: 'ai_syllabus',
+                isCoreTopic: aiGenIsCore || item.isCore
+              })
+            );
+          }
+        } catch {
+          // Offline fallback per topic
+          for (let i = 0; i < perTopic; i++) {
+            const id = `AIQ-${Date.now().toString().slice(-5)}-${Math.floor(Math.random() * 900 + 100)}`;
+            createdBatch.push(
+              normalizeQuestionRecord({
+                id,
+                subject: subjectForGen,
+                chapter: item.chapter,
+                topic: item.topic,
+                type: aiGenType,
+                marks: effMarks,
+                difficulty: aiGenDifficulty,
+                status: 'PENDING',
+                source: 'ai_syllabus',
+                isCoreTopic: aiGenIsCore || item.isCore,
+                prompt:
+                  aiGenType === 'MCQ'
+                    ? `Which statement best describes ${item.topic} (${item.chapter})?`
+                    : `Explain and solve a ${effMarks}-mark CBSE Class 10 board question on ${item.topic} (${item.chapter}).`,
+                options: aiGenType === 'MCQ' ? ['(A) Concept statement A', '(B) Concept statement B', '(C) Concept statement C', '(D) Concept statement D'] : [],
+                answerKey: `Standard CBSE Class 10 solution for ${item.topic} (${effMarks}m).`,
+                markingScheme: scaleMarkingScheme([], effMarks)
+              })
+            );
+          }
+        }
+      }
+
+      if (createdBatch.length > 0) {
+        questionsStore.update((list) => {
+          const existingIds = new Set(createdBatch.map((x) => x.id));
+          return [...createdBatch, ...list.filter((q) => !existingIds.has(q.id))];
+        });
+        qbListFilter = 'PENDING';
+        qbPage = 1;
+        showQbNotice(`Generated ${createdBatch.length} AI Syllabus question(s) as PENDING for review & approval below.`);
+      }
+    } finally {
+      aiGenerating = false;
+    }
   }
 
   function approveQuestion(id) {
     questionsStore.update((list) =>
       list.map((q) => (q.id === id ? { ...q, status: 'APPROVED' } : q))
     );
+    approveTeacherQuestion(id).catch(() => {
+      // Updated locally when backend is offline
+    });
+    showQbNotice(`Approved ${id}. It is now available in 2. Blueprint & Paper Check.`);
+  }
+
+  async function approveAllPending() {
+    const pendingItems = $questionsStore.filter((q) => q.status === 'PENDING');
+    if (pendingItems.length === 0) return;
+    const pendingIds = pendingItems.map((q) => q.id);
+    questionsStore.update((list) =>
+      list.map((q) => (q.status === 'PENDING' ? { ...q, status: 'APPROVED' } : q))
+    );
+    try {
+      await approveAllTeacherQuestions({ question_ids: pendingIds });
+    } catch {
+      // Fallback: keep local store approved when offline
+    }
+    showQbNotice(`Approved all ${pendingItems.length} pending question(s). Ready for 2. Blueprint & Paper Check.`);
+  }
+
+  async function deleteQuestion(q) {
+    const snapshot = $questionsStore;
+    questionsStore.update((list) => list.filter((item) => item.id !== q.id));
+    selectedIds = selectedIds.filter((id) => id !== q.id);
+    try {
+      await deleteTeacherQuestion(q.id);
+      showQbNotice(`Removed question ${q.id}.`);
+    } catch (err) {
+      if (err?.response?.status === 409) {
+        questionsStore.set(snapshot);
+        showQbNotice(err.response?.data?.detail || `Cannot delete ${q.id}: already used in a published paper.`, 'error');
+      } else {
+        showQbNotice(`Removed ${q.id} locally.`);
+      }
+    }
   }
 
   let markSavedId = $state('');
@@ -252,8 +583,15 @@
     blueprintSubject === 'Mathematics' ? BP_CBSE_10_MATH_20 : BP_CBSE_10_SCI_20
   );
 
+  // Include ALL approved questions (manual & ai_syllabus) immediately with no 60-item cap
   let blueprintPool = $derived(
-    $questionsStore.filter((q) => q.subject === blueprintSubject).slice(0, 60)
+    [...$questionsStore]
+      .filter((q) => q.subject === blueprintSubject && q.status === 'APPROVED')
+      .sort((a, b) => {
+        const aiRank = (q) => (q.source === 'ai_syllabus' ? 0 : 1);
+        const diff = aiRank(a) - aiRank(b);
+        return diff !== 0 ? diff : 0;
+      })
   );
 
   // Blueprint Rules & Question Selection Filters
@@ -369,7 +707,7 @@
 
     const coreTopics = activeBlueprint.coreTopics || [];
     const coreMarks = selectedQuestions
-      .filter((q) => coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra'))
+      .filter((q) => Boolean(q.isCoreTopic) || coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra'))
       .reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
     const corePercent = totalMarks > 0 ? Math.round((coreMarks / totalMarks) * 100) : 0;
 
@@ -486,7 +824,7 @@
       (q) => q.status === 'APPROVED' && q.subject === bp.subject
     );
     const coreTopics = bp.coreTopics || [];
-    const isCoreQ = (q) => coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra');
+    const isCoreQ = (q) => Boolean(q.isCoreTopic) || coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra');
 
     const coreTarget = Math.round(target * 0.4);
     const chosen = [];
@@ -714,7 +1052,7 @@
     </div>
   {/if}
 
-  <!-- Tabs -->
+  <!-- Tabs (7 tabs, AI Evaluation & Release last) -->
   <div class="flex flex-wrap gap-2 bg-[#002B44] border border-[#003B5C] rounded-xl p-3 shadow-sm">
     <button
       type="button"
@@ -723,7 +1061,7 @@
         ? 'bg-blue-600 text-white shadow-sm'
         : 'bg-white/10 text-slate-100 border border-white/20 hover:bg-white/20 hover:text-white'}"
     >
-      1. Question Bank ({approvedCount} Approved / {pendingCount} Pending)
+      1. Question Bank &amp; AI Syllabus ({approvedCount} Approved / {pendingCount} Pending)
     </button>
     <button
       type="button"
@@ -754,21 +1092,12 @@
     </button>
     <button
       type="button"
-      onclick={() => (activeTab = 'ai_syllabus')}
-      class="px-4 py-2 rounded-lg text-sm font-medium transition-all cursor-pointer {activeTab === 'ai_syllabus'
-        ? 'bg-blue-600 text-white shadow-sm'
-        : 'bg-white/10 text-slate-100 border border-white/20 hover:bg-white/20 hover:text-white'}"
-    >
-      5. AI Syllabus Generator
-    </button>
-    <button
-      type="button"
       onclick={() => (activeTab = 'ai_paper')}
       class="px-4 py-2 rounded-lg text-sm font-medium transition-all cursor-pointer {activeTab === 'ai_paper'
         ? 'bg-blue-600 text-white shadow-sm'
         : 'bg-white/10 text-slate-100 border border-white/20 hover:bg-white/20 hover:text-white'}"
     >
-      6. AI Smart Paper Generator
+      5. AI Smart Paper Generator
     </button>
     <button
       type="button"
@@ -777,7 +1106,7 @@
         ? 'bg-blue-600 text-white shadow-sm'
         : 'bg-white/10 text-slate-100 border border-white/20 hover:bg-white/20 hover:text-white'}"
     >
-      7. AI Teacher Insights
+      6. AI Teacher Insights
     </button>
     <button
       type="button"
@@ -786,207 +1115,466 @@
         ? 'bg-blue-600 text-white shadow-sm'
         : 'bg-white/10 text-slate-100 border border-white/20 hover:bg-white/20 hover:text-white'}"
     >
-      8. AI Evaluation &amp; Release
+      7. AI Evaluation &amp; Release
     </button>
   </div>
 
-  <!-- TAB 1: QUESTION BANK & APPROVAL -->
+  <!-- TAB 1: UNIFIED QUESTION BANK & AI SYLLABUS -->
   {#if activeTab === 'bank'}
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-      <!-- Import Question Form -->
-      <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-5 h-fit">
-        <div class="flex items-center gap-2 mb-4">
-          <PlusCircle class="w-5 h-5 text-indigo-600" />
-          <h2 class="text-base font-semibold text-slate-900">Import Class 10 Question</h2>
+    <div class="space-y-5">
+      <!-- Top Creation Bar (Mode A Manual vs Mode B AI Syllabus PDF Analyzer & Generator) -->
+      <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
+          <div>
+            <h2 class="text-base font-bold text-slate-900">Create Questions &amp; Extract AI Syllabus</h2>
+            <p class="text-xs text-slate-500">
+              Add manual questions or upload a syllabus PDF / paste text to extract topics and generate AI questions. Approved questions flow immediately into 2. Blueprint &amp; Paper Check.
+            </p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onclick={() => (creationMode = 'manual')}
+              class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border cursor-pointer transition-colors {creationMode === 'manual'
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'}"
+            >
+              <PlusCircle class="w-4 h-4" /> Mode A: Add Manual Question
+            </button>
+            <button
+              type="button"
+              onclick={() => (creationMode = 'ai_syllabus')}
+              class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border cursor-pointer transition-colors {creationMode === 'ai_syllabus'
+                ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
+                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-purple-50'}"
+            >
+              <Sparkles class="w-4 h-4" /> Mode B: AI Syllabus PDF &amp; Generator
+            </button>
+          </div>
         </div>
-        <form onsubmit={importQuestion} class="space-y-3">
-          <div class="grid grid-cols-2 gap-2">
-            <div>
-              <label for="q-subj" class="block text-xs font-medium text-slate-700 mb-1">Subject</label>
-              <select
-                id="q-subj"
-                bind:value={newSubject}
-                onchange={onNewSubjectChange}
-                class="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm bg-white"
-              >
-                <option value="Mathematics">Mathematics</option>
-                <option value="Science">Science</option>
-              </select>
-            </div>
-            <div>
-              <label for="q-topic" class="block text-xs font-medium text-slate-700 mb-1">Topic</label>
-              <select
-                id="q-topic"
-                bind:value={newTopic}
-                class="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm bg-white"
-              >
-                {#each importTopics as t}
-                  <option value={t.topic}>{t.topic}</option>
-                {/each}
-              </select>
-            </div>
-          </div>
 
-          <div class="grid grid-cols-3 gap-2">
-            <div>
-              <label for="q-type" class="block text-xs font-medium text-slate-700 mb-1">Type</label>
-              <select id="q-type" bind:value={newType} class="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm bg-white">
-                <option value="MCQ">MCQ</option>
-                <option value="SHORT">SHORT</option>
-                <option value="LONG">LONG</option>
-              </select>
-            </div>
-            <div>
-              <label for="q-marks" class="block text-xs font-medium text-slate-700 mb-1">Marks (1–20)</label>
-              <input
-                id="q-marks"
-                type="number"
-                min="1"
-                max="20"
-                step="1"
-                bind:value={newMarks}
-                class="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-sm bg-white"
-              />
-            </div>
-            <div>
-              <label for="q-diff" class="block text-xs font-medium text-slate-700 mb-1">Difficulty</label>
-              <select id="q-diff" bind:value={newDifficulty} class="w-full rounded-lg border border-slate-300 px-2 py-2 text-sm bg-white">
-                <option value="Easy">Easy</option>
-                <option value="Medium">Medium</option>
-                <option value="Hard">Hard</option>
-              </select>
-            </div>
+        {#if qbNotice}
+          <div class="px-3.5 py-2.5 rounded-lg border text-xs font-medium flex items-center justify-between gap-2 {qbNoticeType === 'error'
+            ? 'bg-rose-50 border-rose-200 text-rose-800'
+            : 'bg-emerald-50 border-emerald-200 text-emerald-800'}">
+            <span>{qbNotice}</span>
+            <button type="button" onclick={() => (qbNotice = '')} class="font-bold opacity-70 hover:opacity-100 cursor-pointer">×</button>
           </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <span class="text-[11px] font-medium text-slate-500">Quick marks:</span>
-            {#each [1, 2, 3, 4, 5, 10] as preset}
-              <button
-                type="button"
-                onclick={() => (newMarks = preset)}
-                class="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer {Number(newMarks) === preset
-                  ? 'bg-indigo-600 text-white border-indigo-600'
-                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'}"
-              >
-                {preset}m
-              </button>
-            {/each}
-          </div>
+        {/if}
 
-          <div>
-            <label for="q-prompt" class="block text-xs font-medium text-slate-700 mb-1">Question Prompt</label>
-            <textarea
-              id="q-prompt"
-              rows="3"
-              bind:value={newPrompt}
-              required
-              placeholder="Enter CBSE Class 10 question..."
-              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            ></textarea>
+        {#if creationMode === 'manual'}
+          <!-- MODE A: MANUAL QUESTION -->
+          <form onsubmit={importQuestion} class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div class="lg:col-span-5 space-y-3">
+              <div class="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label for="q-subj" class="block text-xs font-medium text-slate-700 mb-1">Subject</label>
+                  <select
+                    id="q-subj"
+                    bind:value={newSubject}
+                    onchange={onNewSubjectChange}
+                    class="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
+                  >
+                    <option value="Mathematics">Mathematics</option>
+                    <option value="Science">Science</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="q-topic" class="block text-xs font-medium text-slate-700 mb-1">Topic (incl. AI Syllabus)</label>
+                  <select
+                    id="q-topic"
+                    bind:value={newTopic}
+                    class="w-full rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
+                  >
+                    {#each importTopics as t}
+                      <option value={t.topic}>{t.topic}</option>
+                    {/each}
+                  </select>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-3 gap-2">
+                <div>
+                  <label for="q-type" class="block text-xs font-medium text-slate-700 mb-1">Type</label>
+                  <select id="q-type" bind:value={newType} class="w-full rounded-lg border border-slate-300 px-2 py-2 text-xs bg-white">
+                    <option value="MCQ">MCQ</option>
+                    <option value="SHORT">SHORT</option>
+                    <option value="LONG">LONG</option>
+                  </select>
+                </div>
+                <div>
+                  <label for="q-marks" class="block text-xs font-medium text-slate-700 mb-1">Marks (1–20)</label>
+                  <input
+                    id="q-marks"
+                    type="number"
+                    min="1"
+                    max="20"
+                    step="1"
+                    bind:value={newMarks}
+                    class="w-full rounded-lg border border-slate-300 px-2 py-2 text-xs bg-white font-semibold"
+                  />
+                </div>
+                <div>
+                  <label for="q-diff" class="block text-xs font-medium text-slate-700 mb-1">Difficulty</label>
+                  <select id="q-diff" bind:value={newDifficulty} class="w-full rounded-lg border border-slate-300 px-2 py-2 text-xs bg-white">
+                    <option value="Easy">Easy</option>
+                    <option value="Medium">Medium</option>
+                    <option value="Hard">Hard</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1">
+                  <span class="text-[11px] font-medium text-slate-500">Quick:</span>
+                  {#each [1, 2, 4, 5, 10] as preset}
+                    <button
+                      type="button"
+                      onclick={() => (newMarks = preset)}
+                      class="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer {Number(newMarks) === preset
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50'}"
+                    >
+                      {preset}m
+                    </button>
+                  {/each}
+                </div>
+                <label class="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+                  <input type="checkbox" bind:checked={newIsCoreTopic} class="rounded border-slate-300 text-indigo-600" />
+                  Core Topic
+                </label>
+              </div>
+
+              <div class="flex items-center gap-3 text-xs">
+                <span class="font-medium text-slate-600">Save Status:</span>
+                <label class="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="radio" bind:group={newStatus} value="APPROVED" class="text-emerald-600" />
+                  <span class="font-semibold text-emerald-700">Approved</span>
+                </label>
+                <label class="inline-flex items-center gap-1 cursor-pointer">
+                  <input type="radio" bind:group={newStatus} value="PENDING" class="text-amber-600" />
+                  <span class="font-semibold text-amber-700">Pending</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="lg:col-span-7 space-y-3">
+              <div>
+                <label for="q-prompt" class="block text-xs font-medium text-slate-700 mb-1">Question Text</label>
+                <textarea
+                  id="q-prompt"
+                  rows="2"
+                  bind:value={newPrompt}
+                  required
+                  placeholder="Enter CBSE Class 10 question..."
+                  class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                ></textarea>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label for="q-key" class="block text-xs font-medium text-slate-700 mb-1">Correct Answer</label>
+                  <input
+                    id="q-key"
+                    type="text"
+                    bind:value={newAnswerKey}
+                    placeholder="Expected final answer"
+                    class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label for="q-rubric" class="block text-xs font-medium text-slate-700 mb-1">CBSE Marking Scheme (1 step/line)</label>
+                  <textarea
+                    id="q-rubric"
+                    rows="2"
+                    bind:value={newRubricText}
+                    class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+                  ></textarea>
+                </div>
+              </div>
+              <div class="flex justify-end">
+                <button
+                  type="submit"
+                  class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs shadow-sm cursor-pointer"
+                >
+                  Save Manual Question ({newStatus})
+                </button>
+              </div>
+            </div>
+          </form>
+        {:else}
+          <!-- MODE B: AI SYLLABUS PDF ANALYZER & QUESTION GENERATOR -->
+          <div class="space-y-4">
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div class="lg:col-span-5 space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                <div class="flex items-center justify-between gap-2">
+                  <label for="syl-subj-inline" class="text-xs font-semibold text-slate-700">Syllabus Subject</label>
+                  <select id="syl-subj-inline" bind:value={sylSubject} class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs bg-white">
+                    <option value="Mathematics">Mathematics</option>
+                    <option value="Science">Science</option>
+                  </select>
+                </div>
+
+                <label class="flex flex-col items-center justify-center border-2 border-dashed border-purple-300 rounded-lg p-3 bg-white hover:bg-purple-50/40 cursor-pointer text-center">
+                  <UploadCloud class="w-6 h-6 text-purple-600 mb-1" />
+                  <span class="text-xs font-semibold text-slate-700">
+                    {sylFileName ? sylFileName : 'Upload Syllabus PDF / DOCX / Image'}
+                  </span>
+                  <span class="text-[11px] text-slate-400">PDF, DOCX, JPG, or PNG</span>
+                  <input type="file" accept=".pdf,.docx,.jpg,.jpeg,.png" class="hidden" onchange={onSylFileChange} />
+                </label>
+
+                {#if sylFileName}
+                  <button type="button" onclick={clearSylFile} class="text-[11px] text-rose-600 hover:underline cursor-pointer">
+                    Remove uploaded file
+                  </button>
+                {/if}
+
+                <div>
+                  <label for="syl-paste" class="block text-[11px] font-semibold text-slate-600 mb-1">Or paste syllabus text</label>
+                  <textarea
+                    id="syl-paste"
+                    rows="3"
+                    bind:value={sylPasteText}
+                    placeholder="e.g. 1. Trigonometry: Sine Ratio, Identities&#10;2. Circles: Tangents to a Circle"
+                    class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+                  ></textarea>
+                </div>
+
+                <button
+                  type="button"
+                  onclick={analyzeSyllabusInline}
+                  disabled={sylAnalyzing}
+                  class="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {#if sylAnalyzing}
+                    <Loader2 class="w-4 h-4 animate-spin" /> Analyzing Syllabus...
+                  {:else}
+                    <Sparkles class="w-4 h-4" /> Analyze Syllabus &amp; Extract Topics
+                  {/if}
+                </button>
+
+                {#if sylError}
+                  <p class="text-xs text-rose-600 font-medium">{sylError}</p>
+                {/if}
+              </div>
+
+              <div class="lg:col-span-7 flex flex-col justify-between gap-3 bg-white border border-slate-200 rounded-xl p-4">
+                <div class="space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 class="text-xs font-bold text-slate-900">
+                        Extracted Chapters &amp; Topics — {$syllabusStore.subject} ({selectedAiTopicsList.length} selected)
+                      </h3>
+                      <p class="text-[11px] text-slate-500">Click topic pills to select them for AI question generation.</p>
+                    </div>
+                    <div class="flex gap-1.5 text-[11px]">
+                      <button type="button" onclick={selectAllAiTopics} class="px-2 py-1 rounded border border-slate-200 hover:bg-slate-50 font-semibold cursor-pointer">
+                        Select All
+                      </button>
+                      <button type="button" onclick={clearAiTopics} class="px-2 py-1 rounded border border-slate-200 hover:bg-slate-50 font-semibold cursor-pointer">
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="max-h-52 overflow-y-auto space-y-2.5 pr-1">
+                    {#each $syllabusStore.chapters || [] as ch (ch.id)}
+                      <div class="space-y-1">
+                        <div class="flex items-center gap-1.5 text-[11px] font-bold text-slate-700">
+                          <span>{ch.name}</span>
+                          {#if ch.is_core}
+                            <span class="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 text-[10px]">Core</span>
+                          {/if}
+                        </div>
+                        <div class="flex flex-wrap gap-1.5">
+                          {#each ch.topics || [] as t}
+                            {@const active = !!selectedAiTopicKeys[`${ch.name}::${t}`]}
+                            <button
+                              type="button"
+                              onclick={() => toggleAiTopicPill(ch.name, t)}
+                              class="px-2.5 py-1 rounded-full text-[11px] font-medium border cursor-pointer transition-colors {active
+                                ? 'bg-purple-600 text-white border-purple-600'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-purple-400'}"
+                            >
+                              {t}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+
+                <!-- Generator Action Strip -->
+                <div class="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                    <div>
+                      <label for="aig-type" class="block text-[11px] font-semibold text-slate-600 mb-0.5">Type</label>
+                      <select id="aig-type" bind:value={aiGenType} onchange={onAiGenTypeChange} class="w-full rounded border border-slate-300 px-2 py-1.5 bg-white">
+                        <option value="MCQ">MCQ</option>
+                        <option value="SHORT">SHORT</option>
+                        <option value="LONG">LONG</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="aig-marks" class="block text-[11px] font-semibold text-slate-600 mb-0.5">Marks (1–20)</label>
+                      <input id="aig-marks" type="number" min="1" max="20" step="1" bind:value={aiGenMarks} class="w-full rounded border border-slate-300 px-2 py-1.5 bg-white font-semibold" />
+                    </div>
+                    <div>
+                      <label for="aig-diff" class="block text-[11px] font-semibold text-slate-600 mb-0.5">Difficulty</label>
+                      <select id="aig-diff" bind:value={aiGenDifficulty} class="w-full rounded border border-slate-300 px-2 py-1.5 bg-white">
+                        <option value="Easy">Easy</option>
+                        <option value="Medium">Medium</option>
+                        <option value="Hard">Hard</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label for="aig-cnt" class="block text-[11px] font-semibold text-slate-600 mb-0.5">Qs / Topic</label>
+                      <input id="aig-cnt" type="number" min="1" max="5" step="1" bind:value={aiGenCountPerTopic} class="w-full rounded border border-slate-300 px-2 py-1.5 bg-white" />
+                    </div>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#each [1, 2, 4, 5, 10] as preset}
+                        <button
+                          type="button"
+                          onclick={() => (aiGenMarks = preset)}
+                          class="px-2 py-0.5 rounded text-[11px] font-semibold border cursor-pointer {Number(aiGenMarks) === preset
+                            ? 'bg-purple-600 text-white border-purple-600'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-purple-50'}"
+                        >
+                          {preset}m
+                        </button>
+                      {/each}
+                      <label class="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 ml-1 cursor-pointer">
+                        <input type="checkbox" bind:checked={aiGenIsCore} class="rounded border-slate-300 text-purple-600" />
+                        Core
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      onclick={generateQuestionsForSelectedTopics}
+                      disabled={aiGenerating || selectedAiTopicsList.length === 0}
+                      class="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      {#if aiGenerating}
+                        <Loader2 class="w-3.5 h-3.5 animate-spin" /> Generating...
+                      {:else}
+                        <Sparkles class="w-3.5 h-3.5" /> Generate Questions for Selected Topics ({selectedAiTopicsList.length})
+                      {/if}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
-          <div>
-            <label for="q-key" class="block text-xs font-medium text-slate-700 mb-1">Answer Key</label>
-            <input
-              id="q-key"
-              type="text"
-              bind:value={newAnswerKey}
-              placeholder="Expected final answer"
-              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-          </div>
-          <div>
-            <label for="q-rubric" class="block text-xs font-medium text-slate-700 mb-1">
-              Step-by-Step Marking Scheme (1 step per line)
-            </label>
-            <textarea
-              id="q-rubric"
-              rows="2"
-              bind:value={newRubricText}
-              class="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
-            ></textarea>
-          </div>
-          <button
-            type="submit"
-            class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-sm py-2.5 rounded-lg cursor-pointer"
-          >
-            Save as PENDING
-          </button>
-        </form>
+        {/if}
       </div>
 
-      <!-- Filterable Question List -->
-      <div class="lg:col-span-2 space-y-4">
-        <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-          <div class="relative sm:col-span-2">
-            <Search class="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              bind:value={qbSearch}
-              oninput={() => (qbPage = 1)}
-              placeholder="Search question ID, prompt, topic..."
-              class="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs"
-            />
+      <!-- Unified Filter Bar & Approval List Directly Below -->
+      <div class="space-y-3">
+        <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap gap-1.5 text-xs">
+              {#each [
+                { key: 'All', label: `All (${$questionsStore.length})` },
+                { key: 'PENDING', label: `Pending Approval (${pendingCount})` },
+                { key: 'APPROVED', label: `Approved (${approvedCount})` },
+                { key: 'manual', label: `Manual (${manualCount})` },
+                { key: 'ai_syllabus', label: `AI Syllabus (${aiSyllabusCount})` }
+              ] as pill}
+                <button
+                  type="button"
+                  onclick={() => { qbListFilter = pill.key; qbPage = 1; }}
+                  class="px-3 py-1.5 rounded-lg font-semibold border cursor-pointer transition-colors {qbListFilter === pill.key
+                    ? pill.key === 'PENDING'
+                      ? 'bg-amber-500 text-white border-amber-500'
+                      : pill.key === 'ai_syllabus'
+                        ? 'bg-purple-600 text-white border-purple-600'
+                        : 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'}"
+                >
+                  {pill.label}
+                </button>
+              {/each}
+            </div>
+
+            {#if pendingCount > 0}
+              <button
+                type="button"
+                onclick={approveAllPending}
+                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm cursor-pointer"
+              >
+                <CheckCircle2 class="w-4 h-4" /> Approve All Pending ({pendingCount})
+              </button>
+            {/if}
           </div>
-          <select
-            bind:value={qbSubjectFilter}
-            onchange={() => {
-              qbTopicFilter = 'All';
-              qbPage = 1;
-            }}
-            aria-label="Subject filter"
-            class="rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
-          >
-            <option value="All">All Subjects</option>
-            <option value="Mathematics">Mathematics</option>
-            <option value="Science">Science</option>
-          </select>
-          <select
-            bind:value={qbStatusFilter}
-            onchange={() => (qbPage = 1)}
-            aria-label="Status filter"
-            class="rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
-          >
-            <option value="All">All Statuses</option>
-            <option value="APPROVED">Approved ({approvedCount})</option>
-            <option value="PENDING">Pending ({pendingCount})</option>
-          </select>
-          <div class="sm:col-span-4 flex flex-wrap items-center justify-between gap-2 pt-1">
+
+          <div class="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+            <div class="relative sm:col-span-2">
+              <Search class="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+              <input
+                type="text"
+                bind:value={qbSearch}
+                oninput={() => (qbPage = 1)}
+                placeholder="Search question ID, prompt, topic, source..."
+                class="w-full rounded-lg border border-slate-300 pl-9 pr-3 py-2 text-xs"
+              />
+            </div>
+            <select
+              bind:value={qbSubjectFilter}
+              onchange={() => { qbTopicFilter = 'All'; qbPage = 1; }}
+              aria-label="Subject filter"
+              class="rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
+            >
+              <option value="All">All Subjects</option>
+              <option value="Mathematics">Mathematics</option>
+              <option value="Science">Science</option>
+            </select>
             <select
               bind:value={qbTopicFilter}
               onchange={() => (qbPage = 1)}
               aria-label="Topic filter"
-              class="rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white"
+              class="rounded-lg border border-slate-300 px-2.5 py-2 text-xs bg-white"
             >
               <option value="All">All Topics ({availableTopicsForFilter.length})</option>
               {#each availableTopicsForFilter as t}
                 <option value={t.topic}>{t.subject}: {t.topic}</option>
               {/each}
             </select>
-            <span class="text-xs text-slate-500">
-              Showing {pagedQuestions.length} of {filteredQuestions.length} questions (Page {safePage}/{totalPages})
-            </span>
+          </div>
+          <div class="text-right text-[11px] text-slate-500">
+            Showing {pagedQuestions.length} of {filteredQuestions.length} questions (Page {safePage}/{totalPages})
           </div>
         </div>
 
         <div class="space-y-3">
           {#each pagedQuestions as q (q.id)}
-            <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+            {@const isAiSrc = q.source === 'ai_syllabus'}
+            <div class="bg-white rounded-xl border {q.status === 'PENDING' ? 'border-amber-300' : 'border-slate-200'} shadow-sm p-4 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
               <div class="space-y-2 flex-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="text-xs font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded">{q.id}</span>
+                  <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full {isAiSrc ? 'bg-purple-100 text-purple-700 border border-purple-200' : 'bg-sky-50 text-sky-700 border border-sky-200'}">
+                    {isAiSrc ? 'AI Syllabus' : 'Manual'}
+                  </span>
+                  {#if q.isCoreTopic}
+                    <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">Core</span>
+                  {/if}
                   <span class="text-xs font-medium text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">{q.subject} &bull; {q.topic}</span>
                   <span class="text-xs text-slate-600">{q.type} &bull; {q.marks}m &bull; {q.difficulty}</span>
                   {#if q.status === 'APPROVED'}
                     <span class="inline-flex items-center gap-1 text-xs font-medium text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full">
-                      <CheckCircle2 class="w-3.5 h-3.5" /> APPROVED
+                      <CheckCircle2 class="w-3.5 h-3.5" /> Approved
                     </span>
                   {:else}
                     <span class="inline-flex items-center gap-1 text-xs font-medium text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full">
-                      <Clock class="w-3.5 h-3.5" /> PENDING
+                      <Clock class="w-3.5 h-3.5" /> Pending
                     </span>
                   {/if}
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <label for="qm-{q.id}" class="font-semibold text-slate-600">Marks:</label>
+                  <label for="qm-{q.id}" class="font-semibold text-slate-600">Edit Marks:</label>
                   <input
                     id="qm-{q.id}"
                     type="number"
@@ -1029,15 +1617,24 @@
                   </div>
                 {/if}
               </div>
-              {#if q.status === 'PENDING'}
+              <div class="shrink-0 flex sm:flex-col gap-2">
+                {#if q.status === 'PENDING'}
+                  <button
+                    type="button"
+                    onclick={() => approveQuestion(q.id)}
+                    class="inline-flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-2 rounded-lg cursor-pointer"
+                  >
+                    <CheckCircle2 class="w-3.5 h-3.5" /> Approve
+                  </button>
+                {/if}
                 <button
                   type="button"
-                  onclick={() => approveQuestion(q.id)}
-                  class="shrink-0 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium px-3 py-2 rounded-lg cursor-pointer"
+                  onclick={() => deleteQuestion(q)}
+                  class="inline-flex items-center justify-center gap-1 border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold px-3 py-2 rounded-lg cursor-pointer"
                 >
-                  Approve Question
+                  <Trash2 class="w-3.5 h-3.5" /> {q.status === 'PENDING' ? 'Reject' : 'Delete'}
                 </button>
-              {/if}
+              </div>
             </div>
           {/each}
         </div>
@@ -1163,6 +1760,12 @@
                 <div class="flex-1 text-sm">
                   <div class="flex flex-wrap items-center gap-2 mb-0.5">
                     <span class="font-semibold text-slate-800">{q.id}</span>
+                    <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-full {q.source === 'ai_syllabus' ? 'bg-purple-100 text-purple-700' : 'bg-sky-50 text-sky-700'}">
+                      {q.source === 'ai_syllabus' ? 'AI Syllabus' : 'Manual'}
+                    </span>
+                    {#if q.isCoreTopic}
+                      <span class="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-700">Core</span>
+                    {/if}
                     <span class="text-xs text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">{q.topic}</span>
                     <span class="text-xs font-medium text-slate-700">{q.type} ({effM}m)</span>
                     {#if hasOv}
@@ -1648,35 +2251,6 @@
         </div>
       </div>
     </div>
-  {:else if activeTab === 'ai_syllabus'}
-    <div class="space-y-6">
-      <div class="flex flex-wrap gap-2">
-        <button
-          type="button"
-          onclick={() => (showQuestionGen = false)}
-          class="px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer {!showQuestionGen
-            ? 'bg-purple-600 text-white'
-            : 'bg-white border border-slate-200 text-slate-700'}"
-        >
-          Step 1: AI Syllabus Upload
-        </button>
-        <button
-          type="button"
-          onclick={() => (showQuestionGen = true)}
-          class="px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer {showQuestionGen
-            ? 'bg-purple-600 text-white'
-            : 'bg-white border border-slate-200 text-slate-700'}"
-        >
-          Step 2: AI Question Generator
-        </button>
-      </div>
-
-      {#if !showQuestionGen}
-        <SyllabusGenerator onContinueToQuestions={() => (showQuestionGen = true)} />
-      {:else}
-        <AIQuestionGenerator />
-      {/if}
-    </div>
   {:else if activeTab === 'ai_paper'}
     <SmartPaperGenerator
       syncedSubject={blueprintSubject}
@@ -1689,7 +2263,7 @@
     />
   {:else if activeTab === 'ai_insights'}
     <TeacherInsightsDashboard onSelectStudent={(sid) => jumpToStudentEvaluation(sid)} />
-  <!-- TAB 8: AI EVALUATION & RELEASE (LAST TAB) -->
+  <!-- TAB 7: AI EVALUATION & RELEASE (LAST TAB) -->
   {:else if activeTab === 'evaluation'}
     <EvaluationPanel />
   {/if}

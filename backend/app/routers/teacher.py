@@ -18,6 +18,7 @@ from app.models import (
 from app.schemas import (
     QuestionCreate,
     QuestionUpdate,
+    ApproveAllQuestionsRequest,
     QuestionTeacherOut,
     PaperValidateRequest,
     PaperPublishRequest,
@@ -50,53 +51,7 @@ def list_teacher_students(
     return collect_unified_students(db)
 
 
-@router.get("/questions", response_model=list[QuestionTeacherOut])
-def list_questions(teacher: User = Depends(require_teacher), db: Session = Depends(get_db)):
-    qs = db.query(Question).order_by(Question.id).all()
-    return [
-        QuestionTeacherOut(
-            id=q.id,
-            subject=q.subject,
-            chapter=q.chapter,
-            topic=q.topic,
-            type=q.type,
-            marks=q.marks,
-            difficulty=q.difficulty,
-            status=q.status,
-            prompt=q.prompt,
-            options=q.options,
-            answer_key=q.answer_key,
-            marking_scheme=q.marking_scheme or [],
-        )
-        for q in qs
-    ]
-
-
-@router.post("/questions", response_model=QuestionTeacherOut)
-def create_question(
-    payload: QuestionCreate,
-    teacher: User = Depends(require_teacher),
-    db: Session = Depends(get_db),
-):
-    qid = f"Q_{int(time.time() * 1000)}"
-    q = Question(
-        id=qid,
-        subject=payload.subject,
-        chapter=payload.chapter,
-        topic=payload.topic,
-        type=payload.type,
-        marks=payload.marks,
-        difficulty=payload.difficulty,
-        status="PENDING",
-        prompt=payload.prompt,
-        options=payload.options,
-        answer_key=payload.answer_key,
-        marking_scheme=payload.marking_scheme,
-        author_id=teacher.id,
-    )
-    db.add(q)
-    db.commit()
-    db.refresh(q)
+def _serialize_question(q: Question) -> QuestionTeacherOut:
     return QuestionTeacherOut(
         id=q.id,
         subject=q.subject,
@@ -106,11 +61,55 @@ def create_question(
         marks=q.marks,
         difficulty=q.difficulty,
         status=q.status,
+        source=getattr(q, "source", None) or "manual",
+        is_core_topic=bool(getattr(q, "is_core_topic", False)),
         prompt=q.prompt,
         options=q.options,
         answer_key=q.answer_key,
         marking_scheme=q.marking_scheme or [],
     )
+
+
+@router.get("/questions", response_model=list[QuestionTeacherOut])
+def list_questions(teacher: User = Depends(require_teacher), db: Session = Depends(get_db)):
+    qs = db.query(Question).order_by(Question.id).all()
+    return [_serialize_question(q) for q in qs]
+
+
+@router.post("/questions", response_model=QuestionTeacherOut)
+def create_question(
+    payload: QuestionCreate,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    qid = f"Q_{int(time.time() * 1000)}"
+    norm_status = str(payload.status or "PENDING").upper()
+    if norm_status not in {"PENDING", "APPROVED"}:
+        norm_status = "PENDING"
+    norm_source = str(payload.source or "manual").lower()
+    if norm_source not in {"manual", "ai_syllabus"}:
+        norm_source = "manual"
+    q = Question(
+        id=qid,
+        subject=payload.subject,
+        chapter=payload.chapter,
+        topic=payload.topic,
+        type=payload.type,
+        marks=payload.marks,
+        difficulty=payload.difficulty,
+        status=norm_status,
+        source=norm_source,
+        is_core_topic=bool(payload.is_core_topic),
+        prompt=payload.prompt,
+        options=payload.options,
+        answer_key=payload.answer_key,
+        marking_scheme=payload.marking_scheme,
+        author_id=teacher.id,
+    )
+    db.add(q)
+    db.commit()
+    db.refresh(q)
+    return _serialize_question(q)
 
 
 def _scale_marking_scheme(raw_scheme, new_marks: int) -> list[dict]:
@@ -194,24 +193,36 @@ def update_question(
     if payload.type is not None:
         q.type = payload.type
     if payload.status is not None:
-        q.status = payload.status
+        q.status = str(payload.status).upper()
+    if payload.source is not None:
+        q.source = payload.source
+    if payload.is_core_topic is not None:
+        q.is_core_topic = bool(payload.is_core_topic)
 
     db.commit()
     db.refresh(q)
-    return QuestionTeacherOut(
-        id=q.id,
-        subject=q.subject,
-        chapter=q.chapter,
-        topic=q.topic,
-        type=q.type,
-        marks=q.marks,
-        difficulty=q.difficulty,
-        status=q.status,
-        prompt=q.prompt,
-        options=q.options,
-        answer_key=q.answer_key,
-        marking_scheme=q.marking_scheme or [],
-    )
+    return _serialize_question(q)
+
+
+@router.post("/questions/approve-all")
+def approve_all_questions(
+    payload: Optional[ApproveAllQuestionsRequest] = None,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    query = db.query(Question).filter(Question.status == "PENDING")
+    if payload:
+        if payload.question_ids:
+            query = query.filter(Question.id.in_(payload.question_ids))
+        if payload.source and payload.source != "All":
+            query = query.filter(Question.source == payload.source)
+    rows = query.all()
+    approved_ids = []
+    for q in rows:
+        q.status = "APPROVED"
+        approved_ids.append(q.id)
+    db.commit()
+    return {"ok": True, "approved_count": len(approved_ids), "approved_ids": approved_ids}
 
 
 @router.patch("/questions/{question_id}/approve")
@@ -225,7 +236,29 @@ def approve_question(
         raise HTTPException(status_code=404, detail="Question not found")
     q.status = "APPROVED"
     db.commit()
-    return {"ok": True, "id": q.id, "status": q.status}
+    return {"ok": True, "id": q.id, "status": q.status, "source": getattr(q, "source", None) or "manual"}
+
+
+@router.delete("/questions/{question_id}")
+def delete_question(
+    question_id: str,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Question).filter(Question.id == question_id).first()
+    if not q:
+        raise HTTPException(status_code=404, detail="Question not found")
+    in_paper = db.query(PaperQuestion).filter(PaperQuestion.question_id == question_id).first()
+    in_marks = db.query(QuestionMark).filter(QuestionMark.question_id == question_id).first()
+    in_ans = db.query(SavedAnswer).filter(SavedAnswer.question_id == question_id).first()
+    if in_paper or in_marks or in_ans:
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot delete a question already referenced in a published paper or student attempt.",
+        )
+    db.delete(q)
+    db.commit()
+    return {"ok": True, "id": question_id}
 
 
 @router.get("/papers")

@@ -46,6 +46,8 @@ class Question(Base):
     marks = Column(Integer, nullable=False)
     difficulty = Column(String, nullable=False)  # 'Easy' | 'Medium' | 'Hard'
     status = Column(String, default="PENDING", index=True)  # 'APPROVED' | 'PENDING'
+    source = Column(String, default="manual", index=True)  # 'manual' | 'ai_syllabus'
+    is_core_topic = Column(Boolean, default=False)
     prompt = Column(Text, nullable=False)
     options = Column(JSON, nullable=True)
     answer_key = Column(Text, nullable=False)

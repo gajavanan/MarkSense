@@ -56,6 +56,9 @@ class QuestionCreate(BaseModel):
     options: Optional[List[str]] = None
     answer_key: str
     marking_scheme: List[dict] = []
+    status: Optional[str] = "PENDING"
+    source: Optional[str] = "manual"
+    is_core_topic: Optional[bool] = False
 
 
 class QuestionUpdate(BaseModel):
@@ -66,6 +69,13 @@ class QuestionUpdate(BaseModel):
     difficulty: Optional[str] = None
     type: Optional[str] = None
     status: Optional[str] = None
+    source: Optional[str] = None
+    is_core_topic: Optional[bool] = None
+
+
+class ApproveAllQuestionsRequest(BaseModel):
+    question_ids: Optional[List[str]] = None
+    source: Optional[str] = None
 
 
 class QuestionTeacherOut(BaseModel):
@@ -77,6 +87,8 @@ class QuestionTeacherOut(BaseModel):
     marks: int
     difficulty: str
     status: str
+    source: str = "manual"
+    is_core_topic: bool = False
     prompt: str
     options: Optional[List[str]] = None
     answer_key: str

@@ -539,13 +539,13 @@
 </script>
 
 <div class="space-y-4">
-  <!-- Unified Tab 8 Header: Filters, Submission Selector & Progress Counter -->
+  <!-- Unified Tab 7 Header: Filters, Submission Selector & Progress Counter -->
   <div class="bg-white rounded-xl border border-slate-200 shadow-sm p-4 space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2">
         <ClipboardCheck class="w-5 h-5 text-purple-600" />
         <div>
-          <h2 class="text-base font-bold text-slate-900">8. AI Evaluation &amp; Release</h2>
+          <h2 class="text-base font-bold text-slate-900">7. AI Evaluation &amp; Release</h2>
           <p class="text-[11px] text-slate-500">
             Review auto-scored MCQs, run AI step evaluation, adjust marks in 0.5 increments, and release results to the Student Portal.
           </p>

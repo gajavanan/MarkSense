@@ -6,12 +6,6 @@
     EyeOff,
     Lock,
     User,
-    ChevronDown,
-    ChevronUp,
-    Shield,
-    BookOpen,
-    UserCheck,
-    Sparkles,
     AlertCircle
   } from 'lucide-svelte';
 
@@ -19,15 +13,7 @@
   let password = $state('');
   let showPassword = $state(false);
   let errorMsg = $state('');
-  let showDemoPanel = $state(false);
   let isSubmitting = $state(false);
-
-  const DEMO_ACCOUNTS = [
-    { label: 'Admin (Gajavanan R)', id: 'Gaja200627', pass: 'GAja27', icon: Shield },
-    { label: 'Teacher (Maths)', id: 'Meer198814', pass: 'MEer14', icon: BookOpen },
-    { label: 'Student (Aarav)', id: 'Aara201101', pass: 'AAra01', icon: UserCheck },
-    { label: 'New Student (Kavya)', id: 'Kavy201129', pass: 'KAvy29', icon: Sparkles }
-  ];
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -36,22 +22,6 @@
     isSubmitting = true;
     try {
       const res = await login(loginId, password);
-      if (!res.ok) {
-        errorMsg = res.error;
-      }
-    } finally {
-      isSubmitting = false;
-    }
-  }
-
-  async function quickFillAndSignIn(id, pass) {
-    if (isSubmitting) return;
-    loginId = id;
-    password = pass;
-    errorMsg = '';
-    isSubmitting = true;
-    try {
-      const res = await login(id, pass);
       if (!res.ok) {
         errorMsg = res.error;
       }
@@ -141,41 +111,6 @@
           Accounts and passwords are issued and managed exclusively by the Tuition Centre Administrator.
         </p>
       </form>
-    </div>
-
-    <!-- Collapsible Quick Demo Credentials -->
-    <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-      <button
-        type="button"
-        onclick={() => (showDemoPanel = !showDemoPanel)}
-        class="w-full px-4 py-3 flex items-center justify-between text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-      >
-        <span>Quick Demo Credentials (For Viva / Testing)</span>
-        {#if showDemoPanel}
-          <ChevronUp class="w-4 h-4 text-slate-500" />
-        {:else}
-          <ChevronDown class="w-4 h-4 text-slate-500" />
-        {/if}
-      </button>
-
-      {#if showDemoPanel}
-        <div class="px-4 pb-4 pt-1 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2">
-          {#each DEMO_ACCOUNTS as acc}
-            {@const Icon = acc.icon}
-            <button
-              type="button"
-              onclick={() => quickFillAndSignIn(acc.id, acc.pass)}
-              class="flex items-center gap-2 p-2.5 rounded-lg border border-slate-200 hover:border-purple-400 hover:bg-purple-50/50 text-left transition-colors cursor-pointer"
-            >
-              <Icon class="w-4 h-4 text-purple-600 shrink-0" />
-              <div class="min-w-0">
-                <p class="text-xs font-semibold text-slate-800 truncate">{acc.label}</p>
-                <p class="text-[11px] font-mono text-slate-500">{acc.id} / {acc.pass}</p>
-              </div>
-            </button>
-          {/each}
-        </div>
-      {/if}
     </div>
   </div>
 </div>

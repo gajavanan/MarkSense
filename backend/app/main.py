@@ -44,6 +44,13 @@ def _ensure_evaluation_columns():
         if "marks_override" not in pq_cols:
             alters.append("ALTER TABLE paper_questions ADD COLUMN marks_override INTEGER")
 
+    if "questions" in tables:
+        q_cols = {c["name"] for c in inspector.get_columns("questions")}
+        if "source" not in q_cols:
+            alters.append("ALTER TABLE questions ADD COLUMN source VARCHAR DEFAULT 'manual'")
+        if "is_core_topic" not in q_cols:
+            alters.append("ALTER TABLE questions ADD COLUMN is_core_topic BOOLEAN DEFAULT 0")
+
     if alters:
         with engine.begin() as conn:
             for stmt in alters:

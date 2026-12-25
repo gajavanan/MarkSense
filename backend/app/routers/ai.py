@@ -28,6 +28,8 @@ class GenerateQuestionsIn(BaseModel):
     question_type: Optional[str] = None
     type: Optional[str] = None
     marks: Optional[int] = None
+    source: str = "ai_syllabus"
+    is_core_topic: bool = False
     save_to_bank: bool = False
 
 
@@ -60,8 +62,11 @@ def ai_status():
 
 
 @router.post("/syllabus/extract")
+@router.post("/syllabus-plan")
+@router.post("/syllabus-upload")
 async def extract_syllabus(
-    file: UploadFile = File(...),
+    file: Optional[UploadFile] = File(default=None),
+    syllabus_text: str = Form(default=""),
     board: str = Form(default="CBSE"),
     class_name: str = Form(default="Class 10"),
     subject: str = Form(default="Mathematics"),
@@ -69,9 +74,9 @@ async def extract_syllabus(
     language: str = Form(default="English"),
     teacher: User = Depends(get_optional_current_user),
 ):
-    file_bytes = await file.read()
-    filename = file.filename or f"CBSE_Class10_{subject}.pdf"
-    mime_type = file.content_type or "application/pdf"
+    file_bytes = await file.read() if file is not None else None
+    filename = (file.filename if file is not None else None) or f"CBSE_Class10_{subject}.txt"
+    mime_type = (file.content_type if file is not None else None) or ("text/plain" if not file_bytes else "application/pdf")
     return extract_syllabus_with_gemini(
         file_bytes=file_bytes,
         filename=filename,
@@ -81,6 +86,7 @@ async def extract_syllabus(
         subject=subject,
         academic_year=academic_year,
         language=language,
+        syllabus_text=syllabus_text,
     )
 
 
@@ -103,6 +109,11 @@ def generate_questions(
         question_types=resolved_types,
         marks=payload.marks,
     )
+    norm_source = payload.source if payload.source in {"manual", "ai_syllabus"} else "ai_syllabus"
+    for q in items:
+        q["source"] = norm_source
+        q["is_core_topic"] = bool(payload.is_core_topic)
+        q["status"] = "PENDING"
     if payload.save_to_bank:
         for q in items:
             if not db.query(Question).filter(Question.id == q["id"]).first():
@@ -116,6 +127,8 @@ def generate_questions(
                         marks=q["marks"],
                         difficulty=q["difficulty"],
                         status="PENDING",
+                        source=norm_source,
+                        is_core_topic=bool(payload.is_core_topic),
                         prompt=q["prompt"],
                         options=q["options"],
                         answer_key=q["answer_key"],

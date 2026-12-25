@@ -133,6 +133,56 @@ def _extract_pdf_text(file_bytes: bytes) -> str:
         return ""
 
 
+def _parse_text_syllabus_fallback(syllabus_text: str, subject: str) -> List[Dict[str, Any]]:
+    lines = [ln.strip(" \t•-*–—") for ln in (syllabus_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return []
+    chapters: List[Dict[str, Any]] = []
+    cur: Optional[Dict[str, Any]] = None
+    for idx, line in enumerate(lines, start=1):
+        if ":" in line:
+            head, tail = line.split(":", 1)
+            topics = [t.strip(" ,;") for t in tail.replace(";", ",").split(",") if t.strip(" ,;")]
+            if topics:
+                chapters.append(
+                    {
+                        "id": f"CH_TXT_{len(chapters) + 1}",
+                        "name": head.strip(),
+                        "weightage_percent": 15,
+                        "is_core": idx == 1,
+                        "topics": topics,
+                        "subtopics": [],
+                    }
+                )
+                cur = None
+                continue
+        if len(line) < 60 and (line[0].isdigit() or line.lower().startswith("chapter") or line.lower().startswith("unit")):
+            cur = {
+                "id": f"CH_TXT_{len(chapters) + 1}",
+                "name": line,
+                "weightage_percent": 15,
+                "is_core": len(chapters) == 0,
+                "topics": [],
+                "subtopics": [],
+            }
+            chapters.append(cur)
+        elif cur is not None:
+            cur["topics"].append(line)
+        else:
+            if not chapters:
+                cur = {
+                    "id": "CH_TXT_1",
+                    "name": f"{subject} Extracted Syllabus",
+                    "weightage_percent": 20,
+                    "is_core": True,
+                    "topics": [],
+                    "subtopics": [],
+                }
+                chapters.append(cur)
+            chapters[0]["topics"].append(line)
+    return [c for c in chapters if c["topics"]]
+
+
 def extract_syllabus_with_gemini(
     file_bytes: Optional[bytes],
     filename: str,
@@ -142,7 +192,9 @@ def extract_syllabus_with_gemini(
     subject: str,
     academic_year: str,
     language: str = "English",
+    syllabus_text: str = "",
 ) -> Dict[str, Any]:
+    clean_text = (syllabus_text or "").strip()
     prompt = (
         f"Extract the structured {board} {class_name} {subject} syllabus for academic year {academic_year} "
         f"in {language} from the uploaded document ({filename}). Return ONLY valid JSON with keys: "
@@ -156,6 +208,8 @@ def extract_syllabus_with_gemini(
             from google.genai import types
 
             parts: List[Any] = [prompt]
+            if clean_text:
+                parts.append(f"Pasted Syllabus Text:\n{clean_text[:15000]}")
             if file_bytes:
                 if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
                     pdf_text = _extract_pdf_text(file_bytes)
@@ -176,6 +230,18 @@ def extract_syllabus_with_gemini(
                 return parsed
         except Exception as exc:
             print(f"[Gemini Syllabus Fallback] {type(exc).__name__}: {exc}")
+
+    if clean_text:
+        text_chapters = _parse_text_syllabus_fallback(clean_text, subject)
+        if text_chapters:
+            return {
+                "board": board,
+                "class_name": class_name,
+                "subject": subject,
+                "academic_year": academic_year,
+                "provider": "fallback_text",
+                "chapters": text_chapters,
+            }
 
     # Fallback CBSE Class 10 deterministic syllabus
     math_chapters = [
@@ -258,6 +324,7 @@ def generate_questions_with_gemini(
                             "explanation": str(item.get("explanation") or ""),
                             "marking_scheme": _ensure_marking_scheme_sum(item.get("marking_scheme"), norm_marks),
                             "status": "PENDING",
+                            "source": "ai_syllabus",
                             "provider": "gemini",
                         }
                     )
@@ -307,6 +374,7 @@ def generate_questions_with_gemini(
                 "explanation": f"Aligned to CBSE Class 10 {subject} blueprint ({norm_marks}m).",
                 "marking_scheme": _ensure_marking_scheme_sum(None, norm_marks),
                 "status": "PENDING",
+                "source": "ai_syllabus",
                 "provider": "fallback",
             }
         )

@@ -303,7 +303,9 @@ def validate_blueprint(
     subject = r.get("subject") or (questions[0].subject if questions else "Mathematics")
     core_set = CORE_MATH_TOPICS if subject == "Mathematics" else CORE_SCI_TOPICS
     core_marks = sum(
-        _eff_marks(q) for q in questions if q.topic in core_set or "Algebra" in (q.chapter or "")
+        _eff_marks(q)
+        for q in questions
+        if bool(getattr(q, "is_core_topic", False)) or q.topic in core_set or "Algebra" in (q.chapter or "")
     )
     core_weight_percent = round((core_marks / total_marks) * 100) if total_marks > 0 else 0
     if core_weight_percent < r["core_weight_min"] or core_weight_percent > r["core_weight_max"]:
