@@ -1,7 +1,7 @@
 <script>
   import { MOCK_SYLLABUS_DATA, AI_QUESTION_TEMPLATES } from '$lib/data/aiMockData';
-  import { activePapersStore } from '$lib/stores/centerData';
-  import { generateSmartPaperAi, formatApiError } from '$lib/api/client';
+  import { activePapersStore, publishedPapersStore } from '$lib/stores/centerData';
+  import { generateSmartPaperAi, publishSmartPaperAi, formatApiError } from '$lib/api/client';
   import { downloadQuestionPaperPdf, downloadAnswerKeyPdf } from '$lib/utils/pdfExport';
   import {
     Sparkles,
@@ -98,7 +98,9 @@
   let generatedPaper = $state(null);
   let isEditingPaper = $state(false);
   let isGeneratingPaper = $state(false);
+  let isPublishing = $state(false);
   let statusMessage = $state('');
+  let statusType = $state('success'); // 'success' | 'error'
 
   let chaptersList = $derived(MOCK_SYLLABUS_DATA[subject] || MOCK_SYLLABUS_DATA.Mathematics);
 
@@ -172,6 +174,15 @@
 
     for (let i = 0; i < Number(mcqCount); i++) {
       const tpl = pool[i % pool.length];
+      const fallbackOpts =
+        Array.isArray(tpl.options) && tpl.options.length >= 4
+          ? tpl.options.slice(0, 4)
+          : [
+              `(A) ${tpl.answer || 'Correct value'}`,
+              '(B) Half of the correct value',
+              '(C) Twice the correct value',
+              '(D) None of the above'
+            ];
       questions.push({
         id: `SP-MCQ-${i + 1}`,
         type: 'MCQ',
@@ -180,7 +191,8 @@
         chapter: selectedChapters[i % Math.max(1, selectedChapters.length)] || tpl.chapter,
         difficulty: i % 2 === 0 ? 'Easy' : 'Medium',
         prompt: `[MCQ] ${tpl.prompt}`,
-        answerKey: tpl.answer,
+        options: fallbackOpts,
+        answerKey: fallbackOpts[0],
         explanation: tpl.explanation,
         markingScheme: tpl.markingScheme
       });
@@ -236,20 +248,82 @@
     statusMessage = `Paper assigned to ${targetBatch}.`;
   }
 
-  function publishPaper() {
-    if (!generatedPaper || !blueprintValid) return;
-    activePapersStore.update((papers) => ({
-      ...papers,
-      [batch]: {
-        id: generatedPaper.id,
+  async function publishPaper() {
+    if (!generatedPaper || !blueprintValid || isPublishing) return;
+    isPublishing = true;
+    statusMessage = '';
+    statusType = 'success';
+    try {
+      const res = await publishSmartPaperAi({
         title: generatedPaper.title,
         subject: generatedPaper.subject,
-        durationMinutes: generatedPaper.durationMinutes,
-        totalMarks: generatedPaper.totalMarks,
-        questionIds: generatedPaper.questions.map((q) => q.id)
+        batch,
+        duration_minutes: Number(generatedPaper.durationMinutes || durationMinutes) || 30,
+        total_marks: Number(generatedPaper.totalMarks || computedTotalMarks),
+        status: 'PUBLISHED',
+        questions: (generatedPaper.questions || []).map((q) => ({
+          id: q.id,
+          subject: q.subject || generatedPaper.subject,
+          chapter: q.chapter || selectedChapters[0] || 'General',
+          topic: q.topic || q.chapter || 'General',
+          type: q.type || 'SHORT',
+          marks: Number(q.marks) || 1,
+          difficulty: q.difficulty || 'Medium',
+          prompt: q.prompt || '',
+          options: Array.isArray(q.options) ? q.options : null,
+          answer_key: q.answerKey || q.answer_key || 'Refer to marking scheme.',
+          marking_scheme: Array.isArray(q.markingScheme || q.marking_scheme)
+            ? q.markingScheme || q.marking_scheme
+            : []
+        }))
+      });
+
+      if (!res?.paper_id) {
+        statusType = 'error';
+        statusMessage = 'Backend did not return a persisted paper ID. Paper was not published.';
+        return;
       }
-    }));
-    statusMessage = `Published "${generatedPaper.title}" to ${batch}!`;
+
+      const persistedQuestions = Array.isArray(res.questions) && res.questions.length > 0
+        ? res.questions
+        : generatedPaper.questions;
+      const targetBatches = Array.isArray(res.batches) && res.batches.length > 0 ? res.batches : [batch];
+      const paperIds = Array.isArray(res.paper_ids) && res.paper_ids.length > 0 ? res.paper_ids : [res.paper_id];
+
+      const entries = targetBatches.map((b, idx) => ({
+        id: paperIds[idx] || res.paper_id,
+        title: res.title || generatedPaper.title,
+        subject: res.subject || generatedPaper.subject,
+        batch: b,
+        status: res.status || 'PUBLISHED',
+        totalMarks: Number(res.total_marks || generatedPaper.totalMarks),
+        durationMinutes: Number(res.duration_minutes || generatedPaper.durationMinutes),
+        durationSeconds: Number(res.duration_seconds || (Number(generatedPaper.durationMinutes) * 60)),
+        questions: persistedQuestions.map((q, qIdx) => ({ ...q, number: qIdx + 1 }))
+      }));
+
+      activePapersStore.update((papers) => {
+        const next = { ...(papers || {}) };
+        entries.forEach((entry) => {
+          next[entry.batch] = entry;
+        });
+        return next;
+      });
+      publishedPapersStore.update((list) => {
+        const newIds = new Set(entries.map((e) => e.id));
+        return [...entries, ...(Array.isArray(list) ? list : []).filter((p) => p && !newIds.has(p.id))];
+      });
+
+      generatedPaper = { ...generatedPaper, id: res.paper_id, batch: res.batch || batch, questions: persistedQuestions };
+      statusType = 'success';
+      statusMessage = `Published "${entries[0].title}" (${res.paper_id}) to ${entries.map((e) => e.batch).join(' & ')}! Students can now see it in Active & Pending Assessments.`;
+    } catch (err) {
+      const info = formatApiError(err);
+      statusType = 'error';
+      statusMessage = `Failed to publish paper: ${info.message}`;
+    } finally {
+      isPublishing = false;
+    }
   }
 
   function downloadPdf() {
@@ -449,16 +523,18 @@
           <button
             type="button"
             onclick={publishPaper}
-            disabled={!blueprintValid}
+            disabled={!blueprintValid || isPublishing}
             class="inline-flex items-center gap-1 px-4 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
           >
-            <Send class="w-3.5 h-3.5" /> Publish Paper
+            <Send class="w-3.5 h-3.5" /> {isPublishing ? 'Publishing...' : 'Publish Paper'}
           </button>
         </div>
       </div>
 
       {#if statusMessage}
-        <div class="mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-medium">
+        <div class="mb-4 p-3 rounded-lg border text-xs font-medium {statusType === 'error'
+          ? 'bg-rose-50 border-rose-200 text-rose-800'
+          : 'bg-emerald-50 border-emerald-200 text-emerald-800'}">
           {statusMessage}
         </div>
       {/if}

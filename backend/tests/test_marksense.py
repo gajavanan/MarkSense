@@ -889,6 +889,23 @@ def test_15_unified_question_bank_and_ai_syllabus():
             del_res = c.delete(f"/api/v1/teacher/questions/{ai_ids[0]}", headers=t_headers)
             assert del_res.status_code == 200, del_res.text
             created_ids.remove(ai_ids[0])
+
+            # 6. Validate/publish returns exact missing IDs in HTTP 400 detail
+            miss_res = c.post(
+                "/api/v1/teacher/papers/validate",
+                headers=t_headers,
+                json={"subject": "Mathematics", "question_ids": [ai_ids[1], "Q_MISSING_999"]},
+            )
+            assert miss_res.status_code == 400, miss_res.text
+            assert "Q_MISSING_999" in miss_res.json()["detail"]
+
+            miss_pub = c.post(
+                "/api/v1/teacher/papers/publish",
+                headers=t_headers,
+                json={"subject": "Mathematics", "question_ids": [ai_ids[1], "Q_MISSING_888"]},
+            )
+            assert miss_pub.status_code == 400, miss_pub.text
+            assert "Q_MISSING_888" in miss_pub.json()["detail"]
         finally:
             if created_ids:
                 db = SessionLocal()
@@ -897,3 +914,249 @@ def test_15_unified_question_bank_and_ai_syllabus():
                     db.commit()
                 finally:
                     db.close()
+
+
+def test_16_smart_paper_publish_and_student_visibility():
+    from app.models import Question, PaperVersion, PaperQuestion
+
+    with TestClient(app) as c:
+        t_tok = c.post("/api/v1/auth/login", json={"login_id": "Meer198814", "password": "MEer14"}).json()["access_token"]
+        b_tok = c.post("/api/v1/auth/login", json={"login_id": "Diya201201", "password": "DIya01"}).json()["access_token"]
+        a_tok = c.post("/api/v1/auth/login", json={"login_id": "Aara201101", "password": "AAra01"}).json()["access_token"]
+        t_headers = {"Authorization": f"Bearer {t_tok}"}
+        b_headers = {"Authorization": f"Bearer {b_tok}"}
+        a_headers = {"Authorization": f"Bearer {a_tok}"}
+
+        paper_ids = []
+        created_qids = []
+        try:
+            pub = c.post(
+                "/api/v1/ai/smart-paper/publish",
+                headers=t_headers,
+                json={
+                    "title": "AI Smart Batch B Mock",
+                    "subject": "Mathematics",
+                    "batch": "Batch B",
+                    "duration_minutes": 30,
+                    "total_marks": 7,
+                    "status": "PUBLISHED",
+                    "questions": [
+                        {
+                            "id": "SP-MCQ-1",
+                            "type": "MCQ",
+                            "marks": 1,
+                            "chapter": "Quadratic Equations",
+                            "prompt": "Find the sum of roots of x^2 - 5x + 6 = 0.",
+                            "options": ["(A) 5", "(B) -5", "(C) 6", "(D) -6"],
+                            "answerKey": "(A) 5",
+                            "markingScheme": [{"step": "Sum = -b/a = 5", "marks": 1.0}],
+                        },
+                        {
+                            "id": "SP-SA-1",
+                            "type": "SHORT",
+                            "marks": 2,
+                            "chapter": "Arithmetic Progressions",
+                            "prompt": "Find the 10th term of AP 2, 5, 8, ...",
+                            "answerKey": "29",
+                            "markingScheme": [{"step": "a_n = a + (n-1)d", "marks": 1.0}, {"step": "29", "marks": 1.0}],
+                        },
+                        {
+                            "id": "SP-LA-1",
+                            "type": "LONG",
+                            "marks": 4,
+                            "chapter": "Triangles",
+                            "prompt": "State and prove Basic Proportionality Theorem.",
+                            "answerKey": "Proof complete.",
+                            "markingScheme": [{"step": "Statement & diagram", "marks": 1.0}, {"step": "Proof", "marks": 3.0}],
+                        },
+                    ],
+                },
+            )
+            assert pub.status_code == 200, pub.text
+            body = pub.json()
+            assert body["status"] == "PUBLISHED"
+            assert body["paper_id"].startswith("PV_")
+            assert body["batch"] == "Batch B"
+            paper_ids.extend(body["paper_ids"])
+            created_qids.extend(q["id"] for q in body["questions"])
+
+            # Batch B student sees the newly published smart paper immediately
+            b_papers = c.get("/api/v1/student/assessments", headers=b_headers).json()
+            assert any(p["id"] == body["paper_id"] and p["title"] == "AI Smart Batch B Mock" for p in b_papers)
+
+            # Batch A student does NOT see a Batch B-only smart paper
+            a_papers = c.get("/api/v1/student/assessments", headers=a_headers).json()
+            assert not any(p["id"] == body["paper_id"] for p in a_papers)
+
+            # Also verify shorthand batch="ALL" matches both Batch A and Batch B
+            pub_all = c.post(
+                "/api/v1/ai/smart-paper/publish",
+                headers=t_headers,
+                json={
+                    "title": "AI Smart All Batches Quiz",
+                    "subject": "Science",
+                    "batch": "ALL",
+                    "duration_minutes": 15,
+                    "total_marks": 1,
+                    "questions": [
+                        {
+                            "id": created_qids[0],
+                            "type": "MCQ",
+                            "marks": 1,
+                            "chapter": "Electricity",
+                            "prompt": "Unit of resistance?",
+                            "answerKey": "Ohm",
+                        }
+                    ],
+                },
+            )
+            assert pub_all.status_code == 200, pub_all.text
+            all_pids = pub_all.json()["paper_ids"]
+            paper_ids.extend(all_pids)
+            assert len(all_pids) == 2
+
+            # Verify case-insensitive / shorthand matching in _batch_matches
+            from app.routers.student import _batch_matches
+            assert _batch_matches("B", "Batch B") is True
+            assert _batch_matches("batch a", "A") is True
+            assert _batch_matches("ALL", "Batch B") is True
+            assert _batch_matches("Batch B", "Batch A") is False
+        finally:
+            db = SessionLocal()
+            try:
+                if paper_ids:
+                    db.query(PaperQuestion).filter(PaperQuestion.paper_id.in_(paper_ids)).delete(synchronize_session=False)
+                    db.query(PaperVersion).filter(PaperVersion.id.in_(paper_ids)).delete(synchronize_session=False)
+                if created_qids:
+                    db.query(Question).filter(Question.id.in_(created_qids)).delete(synchronize_session=False)
+                db.commit()
+            finally:
+                db.close()
+
+
+def test_17_mcq_options_persisted_and_returned_for_new_tests():
+    from app.models import Question, PaperVersion, PaperQuestion
+
+    with TestClient(app) as c:
+        t_tok = c.post("/api/v1/auth/login", json={"login_id": "Meer198814", "password": "MEer14"}).json()["access_token"]
+        b_tok = c.post("/api/v1/auth/login", json={"login_id": "Diya201201", "password": "DIya01"}).json()["access_token"]
+        t_headers = {"Authorization": f"Bearer {t_tok}"}
+        b_headers = {"Authorization": f"Bearer {b_tok}"}
+
+        created_qids = []
+        paper_ids = []
+        try:
+            # 1. Manual MCQ created with missing options -> safeguarded to 4 valid options including answer_key
+            m_res = c.post(
+                "/api/v1/teacher/questions",
+                headers=t_headers,
+                json={
+                    "subject": "Mathematics",
+                    "chapter": "Real Numbers",
+                    "topic": "Real Numbers",
+                    "type": "MCQ",
+                    "marks": 1,
+                    "difficulty": "Easy",
+                    "prompt": "What is LCM(12, 30)?",
+                    "options": None,
+                    "answer_key": "60",
+                    "status": "APPROVED",
+                    "source": "manual",
+                },
+            )
+            assert m_res.status_code == 200, m_res.text
+            mq = m_res.json()
+            created_qids.append(mq["id"])
+            assert isinstance(mq["options"], list) and len(mq["options"]) == 4
+            assert any("60" in o for o in mq["options"])
+
+            # 2. PATCH options persists custom A/B/C/D options
+            custom_opts = ["(A) 30", "(B) 60", "(C) 90", "(D) 120"]
+            upd = c.patch(
+                f"/api/v1/teacher/questions/{mq['id']}",
+                headers=t_headers,
+                json={"options": custom_opts},
+            )
+            assert upd.status_code == 200, upd.text
+            assert upd.json()["options"] == custom_opts
+
+            # 3. AI Syllabus MCQ always returns 4 options
+            ai_res = c.post(
+                "/api/v1/ai/questions/generate",
+                headers=t_headers,
+                json={
+                    "subject": "Mathematics",
+                    "chapter": "Quadratic Equations",
+                    "topic": "Quadratic Formula",
+                    "count": 1,
+                    "marks": 1,
+                    "difficulty": "Easy",
+                    "question_types": ["MCQ"],
+                    "source": "ai_syllabus",
+                    "save_to_bank": True,
+                },
+            )
+            assert ai_res.status_code == 200, ai_res.text
+            ai_q = ai_res.json()["questions"][0]
+            created_qids.append(ai_q["id"])
+            assert isinstance(ai_q["options"], list) and len(ai_q["options"]) == 4
+
+            # 4. Smart Paper published with MCQ options=None -> persists & returns 4 options in student endpoints
+            sp_res = c.post(
+                "/api/v1/ai/smart-paper/publish",
+                headers=t_headers,
+                json={
+                    "title": "New MCQ Options Check Test",
+                    "subject": "Mathematics",
+                    "batch": "Batch B",
+                    "duration_minutes": 20,
+                    "total_marks": 2,
+                    "questions": [
+                        {
+                            "id": "SP-MCQ-NOOPT",
+                            "type": "MCQ",
+                            "marks": 1,
+                            "chapter": "Real Numbers",
+                            "prompt": "Find HCF(12, 18).",
+                            "options": None,
+                            "answerKey": "6",
+                        },
+                        {
+                            "id": mq["id"],
+                            "type": "MCQ",
+                            "marks": 1,
+                            "chapter": "Real Numbers",
+                            "prompt": "What is LCM(12, 30)?",
+                            "answerKey": "60",
+                        },
+                    ],
+                },
+            )
+            assert sp_res.status_code == 200, sp_res.text
+            sp_body = sp_res.json()
+            paper_ids.extend(sp_body["paper_ids"])
+            for sq in sp_body["questions"]:
+                created_qids.append(sq["id"])
+                assert isinstance(sq["options"], list) and len(sq["options"]) == 4
+
+            # Verify GET /api/v1/student/assessments and GET /api/v1/student/assessments/{paper_id}
+            stu_list = c.get("/api/v1/student/assessments", headers=b_headers).json()
+            paper = next(p for p in stu_list if p["id"] == sp_body["paper_id"])
+            for q in paper["questions"]:
+                assert isinstance(q["options"], list) and len(q["options"]) == 4
+
+            detail = c.get(f"/api/v1/student/assessments/{sp_body['paper_id']}", headers=b_headers)
+            assert detail.status_code == 200, detail.text
+            for q in detail.json()["questions"]:
+                assert isinstance(q["options"], list) and len(q["options"]) == 4
+        finally:
+            db = SessionLocal()
+            try:
+                if paper_ids:
+                    db.query(PaperQuestion).filter(PaperQuestion.paper_id.in_(paper_ids)).delete(synchronize_session=False)
+                    db.query(PaperVersion).filter(PaperVersion.id.in_(paper_ids)).delete(synchronize_session=False)
+                for qid in set(created_qids):
+                    db.query(Question).filter(Question.id == qid).delete()
+                db.commit()
+            finally:
+                db.close()

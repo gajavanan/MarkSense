@@ -65,13 +65,54 @@
   let creationMode = $state('manual'); // 'manual' | 'ai_syllabus'
   let teacherPapers = $state([]);
   let expandedPendingPaperId = $state(null);
+  let bpErrorMsg = $state('');
+
+  let safeQuestions = $derived.by(() => {
+    const raw = Array.isArray($questionsStore) ? $questionsStore : [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      if (!item || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      const norm = normalizeQuestionRecord(item);
+      if (norm) out.push(norm);
+    }
+    return out;
+  });
+
+  function pruneStaleSelections(validIds) {
+    if (!(validIds instanceof Set)) return 0;
+    const prevCount = selectedIds.length;
+    const nextSelected = selectedIds.filter((id) => validIds.has(String(id)));
+    const removed = prevCount - nextSelected.length;
+    if (removed > 0) {
+      selectedIds = nextSelected;
+      const nextOv = {};
+      for (const [k, v] of Object.entries(bpMarksOverrides || {})) {
+        if (validIds.has(String(k))) nextOv[k] = v;
+      }
+      bpMarksOverrides = nextOv;
+    }
+    return removed;
+  }
+
+  function applyLiveBackendQuestions(list) {
+    if (!Array.isArray(list)) return;
+    mergeQuestionsIntoStore(list, { authoritative: true });
+    const liveIds = new Set(list.filter((q) => q && q.id !== undefined && q.id !== null).map((q) => String(q.id)));
+    const removed = pruneStaleSelections(liveIds);
+    if (removed > 0) {
+      bpErrorMsg = `Removed ${removed} stale question selection(s) no longer present in the database.`;
+    }
+  }
 
   onMount(async () => {
     try {
-      const [stuRes, evalRes, qRes] = await Promise.allSettled([
+      const [stuRes, evalRes, qRes, paperRes] = await Promise.allSettled([
         getTeacherStudents(),
         getTeacherEvaluations(),
-        getTeacherQuestions()
+        getTeacherQuestions(),
+        getTeacherPapers()
       ]);
       if (stuRes.status === 'fulfilled' && Array.isArray(stuRes.value)) {
         mergeStudentsIntoUsers(stuRes.value);
@@ -80,10 +121,13 @@
         mergeEvaluationsIntoStore(evalRes.value);
       }
       if (qRes.status === 'fulfilled' && Array.isArray(qRes.value)) {
-        mergeQuestionsIntoStore(qRes.value);
+        applyLiveBackendQuestions(qRes.value);
+      }
+      if (paperRes.status === 'fulfilled' && Array.isArray(paperRes.value)) {
+        teacherPapers = paperRes.value.filter((p) => p && p.id);
       }
     } catch {
-      // Offline fallback already loaded from centerData & evaluationStore
+      bpErrorMsg = 'Using local fallback data because the backend API could not be reached.';
     }
   });
 
@@ -108,37 +152,88 @@
 
   async function loadTeacherPapers() {
     try {
+      bpErrorMsg = '';
       const data = await getTeacherPapers();
-      if (Array.isArray(data)) teacherPapers = data;
-    } catch {
-      // Fallback computed from local stores below
+      if (Array.isArray(data)) {
+        const seen = new Set();
+        teacherPapers = data.filter((p) => {
+          if (!p || !p.id || seen.has(p.id)) return false;
+          seen.add(p.id);
+          return true;
+        });
+      }
+    } catch (err) {
+      bpErrorMsg =
+        err?.response?.data?.detail ||
+        'Could not refresh published papers from server — showing locally cached papers.';
     }
   }
 
   let displayedPublishedPapers = $derived.by(() => {
-    if (teacherPapers.length > 0) return teacherPapers;
-    const allStu = $usersStore.filter((u) => u.role === 'STUDENT');
-    return $publishedPapersStore.map((p) => {
-      const target = p.batch === 'Both' || p.batch === 'Both Batches'
-        ? allStu
-        : allStu.filter((s) => s.batch === p.batch);
-      return {
-        id: p.id,
-        title: p.title,
-        subject: p.subject,
-        batch: p.batch,
-        total_marks: p.totalMarks,
-        duration_minutes: p.durationMinutes,
+    const sourceList = teacherPapers.length > 0 ? teacherPapers : null;
+    const seen = new Set();
+    if (sourceList) {
+      return sourceList
+        .filter((p) => {
+          if (!p || !p.id || seen.has(p.id)) return false;
+          seen.add(p.id);
+          return true;
+        })
+        .map((p) => ({
+          id: p.id,
+          title: p.title || p.id,
+          subject: p.subject || 'Mathematics',
+          batch: p.batch || 'Both Batches',
+          total_marks: Number(p.total_marks) || 20,
+          duration_minutes: Number(p.duration_minutes) || 30,
+          attended_count: Number(p.attended_count) || 0,
+          pending_count: Number(p.pending_count) || 0,
+          pending_students: Array.isArray(p.pending_students) ? p.pending_students : []
+        }));
+    }
+    const allStu = (Array.isArray($usersStore) ? $usersStore : []).filter(
+      (u) => u && String(u.role || '').toUpperCase() === 'STUDENT'
+    );
+    const localPapers = Array.isArray($publishedPapersStore) ? $publishedPapersStore : [];
+    const out = [];
+    for (let i = 0; i < localPapers.length; i++) {
+      const p = localPapers[i];
+      if (!p) continue;
+      const baseId = p.id || `LOCAL_PV_${i}`;
+      const uniqueKey = seen.has(baseId) ? `${baseId}_${p.batch || i}_${i}` : baseId;
+      seen.add(uniqueKey);
+      const target =
+        p.batch === 'Both' || p.batch === 'Both Batches'
+          ? allStu
+          : allStu.filter((s) => s.batch === p.batch);
+      out.push({
+        id: uniqueKey,
+        title: p.title || uniqueKey,
+        subject: p.subject || 'Mathematics',
+        batch: p.batch || 'Both Batches',
+        total_marks: Number(p.totalMarks ?? p.total_marks) || 20,
+        duration_minutes: Number(p.durationMinutes ?? p.duration_minutes) || 30,
         attended_count: 0,
         pending_count: target.length,
-        pending_students: target.map((s) => ({ id: s.id, login_id: s.id, name: s.name, batch: s.batch }))
-      };
-    });
+        pending_students: target.map((s) => ({
+          id: s.id,
+          login_id: s.loginId || s.login_id || s.id,
+          name: s.name || s.id,
+          batch: s.batch || 'Batch A'
+        }))
+      });
+    }
+    return out;
   });
 
   $effect(() => {
     if (activeTab === 'blueprint') {
       loadTeacherPapers();
+      getTeacherQuestions()
+        .then((qs) => {
+          if (Array.isArray(qs)) applyLiveBackendQuestions(qs);
+        })
+        .catch(() => {});
     }
   });
 
@@ -225,6 +320,10 @@
   let newStatus = $state('APPROVED');
   let newPrompt = $state('');
   let newAnswerKey = $state('');
+  let newOptA = $state('');
+  let newOptB = $state('');
+  let newOptC = $state('');
+  let newOptD = $state('');
   let newRubricText = $state('Formula / setup identified (1m)\nFinal calculation & unit (1m)');
 
   let importTopics = $derived(mergedAllTopics.filter((t) => t.subject === newSubject));
@@ -242,7 +341,6 @@
       subject: newSubject
     };
     const clampedMarks = Math.max(1, Math.min(20, Math.round(Number(newMarks) || 1)));
-    const tempId = `Q_${Date.now()}`;
     const rawSteps = newRubricText
       .split('\n')
       .map((line) => line.trim())
@@ -252,27 +350,16 @@
         marks: clampedMarks
       }));
     const parsedSteps = scaleMarkingScheme(rawSteps, clampedMarks);
-    const options = newType === 'MCQ' ? ['(A) Option A', '(B) Option B', '(C) Option C', '(D) Option D'] : [];
     const ansKey = newAnswerKey.trim() || 'Marking guide provided in rubric.';
-
-    let savedQ = normalizeQuestionRecord({
-      id: tempId,
-      board: 'CBSE',
-      classLevel: 'Class 10',
-      subject: newSubject,
-      chapter: topicMeta.chapter,
-      topic: newTopic,
-      marks: clampedMarks,
-      difficulty: newDifficulty,
-      type: newType,
-      prompt: newPrompt.trim(),
-      options,
-      answerKey: ansKey,
-      markingScheme: parsedSteps,
-      status: newStatus,
-      source: 'manual',
-      isCoreTopic: newIsCoreTopic
-    });
+    const options =
+      newType === 'MCQ'
+        ? [
+            newOptA.trim() || `(A) ${newAnswerKey.trim() || 'Option A'}`,
+            newOptB.trim() || '(B) Option B',
+            newOptC.trim() || '(C) Option C',
+            newOptD.trim() || '(D) None of the above'
+          ]
+        : [];
 
     try {
       const apiRes = await createTeacherQuestion({
@@ -290,16 +377,28 @@
         source: 'manual',
         is_core_topic: newIsCoreTopic
       });
-      if (apiRes?.id) savedQ = normalizeQuestionRecord(apiRes);
-    } catch {
-      // Saved locally in questionsStore / localStorage when offline
+      if (!apiRes?.id) {
+        showQbNotice('Backend did not return a database question ID. Question was not added to the selectable pool.', 'error');
+        return;
+      }
+      const savedQ = normalizeQuestionRecord({ ...apiRes, id: String(apiRes.id) });
+      questionsStore.update((list) => [savedQ, ...list.filter((item) => String(item.id) !== savedQ.id)]);
+      newPrompt = '';
+      newAnswerKey = '';
+      newOptA = '';
+      newOptB = '';
+      newOptC = '';
+      newOptD = '';
+      qbPage = 1;
+      showQbNotice(`Saved manual question ${savedQ.id} to database as ${savedQ.status} (${savedQ.marks}m).`);
+    } catch (err) {
+      const detail = err?.response?.data?.detail;
+      showQbNotice(
+        (typeof detail === 'string' && detail) ||
+          'Failed to save question to backend database. Ensure the FastAPI server is running on port 8000.',
+        'error'
+      );
     }
-
-    questionsStore.update((list) => [savedQ, ...list.filter((item) => item.id !== savedQ.id)]);
-    newPrompt = '';
-    newAnswerKey = '';
-    qbPage = 1;
-    showQbNotice(`Saved manual question ${savedQ.id} as ${savedQ.status} (${savedQ.marks}m).`);
   }
 
   // Mode B: AI Syllabus PDF Analyzer & Question Generator
@@ -443,6 +542,7 @@
     const createdBatch = [];
 
     try {
+      const failedTopics = [];
       for (const item of selectedAiTopicsList) {
         try {
           const res = await generateQuestionsAi({
@@ -457,10 +557,16 @@
             is_core_topic: aiGenIsCore || item.isCore,
             save_to_bank: true
           });
+          if (res?.saved_to_bank === false) {
+            failedTopics.push(item.topic);
+            continue;
+          }
           for (const gq of res?.questions || []) {
+            if (!gq?.id) continue;
             createdBatch.push(
               normalizeQuestionRecord({
                 ...gq,
+                id: String(gq.id),
                 status: 'PENDING',
                 source: 'ai_syllabus',
                 isCoreTopic: aiGenIsCore || item.isCore
@@ -468,42 +574,21 @@
             );
           }
         } catch {
-          // Offline fallback per topic
-          for (let i = 0; i < perTopic; i++) {
-            const id = `AIQ-${Date.now().toString().slice(-5)}-${Math.floor(Math.random() * 900 + 100)}`;
-            createdBatch.push(
-              normalizeQuestionRecord({
-                id,
-                subject: subjectForGen,
-                chapter: item.chapter,
-                topic: item.topic,
-                type: aiGenType,
-                marks: effMarks,
-                difficulty: aiGenDifficulty,
-                status: 'PENDING',
-                source: 'ai_syllabus',
-                isCoreTopic: aiGenIsCore || item.isCore,
-                prompt:
-                  aiGenType === 'MCQ'
-                    ? `Which statement best describes ${item.topic} (${item.chapter})?`
-                    : `Explain and solve a ${effMarks}-mark CBSE Class 10 board question on ${item.topic} (${item.chapter}).`,
-                options: aiGenType === 'MCQ' ? ['(A) Concept statement A', '(B) Concept statement B', '(C) Concept statement C', '(D) Concept statement D'] : [],
-                answerKey: `Standard CBSE Class 10 solution for ${item.topic} (${effMarks}m).`,
-                markingScheme: scaleMarkingScheme([], effMarks)
-              })
-            );
-          }
+          failedTopics.push(item.topic);
         }
       }
 
       if (createdBatch.length > 0) {
         questionsStore.update((list) => {
-          const existingIds = new Set(createdBatch.map((x) => x.id));
-          return [...createdBatch, ...list.filter((q) => !existingIds.has(q.id))];
+          const existingIds = new Set(createdBatch.map((x) => String(x.id)));
+          return [...createdBatch, ...list.filter((q) => !existingIds.has(String(q.id)))];
         });
         qbListFilter = 'PENDING';
         qbPage = 1;
-        showQbNotice(`Generated ${createdBatch.length} AI Syllabus question(s) as PENDING for review & approval below.`);
+        showQbNotice(`Generated and saved ${createdBatch.length} AI Syllabus question(s) to database as PENDING for review & approval below.`);
+      }
+      if (failedTopics.length > 0) {
+        sylError = `Could not save AI questions to database for: ${failedTopics.join(', ')}. Ensure the FastAPI backend is running.`;
       }
     } finally {
       aiGenerating = false;
@@ -585,12 +670,11 @@
 
   // Include ALL approved questions (manual & ai_syllabus) immediately with no 60-item cap
   let blueprintPool = $derived(
-    [...$questionsStore]
-      .filter((q) => q.subject === blueprintSubject && q.status === 'APPROVED')
+    safeQuestions
+      .filter((q) => q && q.subject === blueprintSubject && q.status === 'APPROVED')
       .sort((a, b) => {
         const aiRank = (q) => (q.source === 'ai_syllabus' ? 0 : 1);
-        const diff = aiRank(a) - aiRank(b);
-        return diff !== 0 ? diff : 0;
+        return aiRank(a) - aiRank(b);
       })
   );
 
@@ -613,25 +697,28 @@
   let bpMarksOverrides = $state({});
 
   function effectiveMark(q) {
-    const ov = bpMarksOverrides[q.id];
+    if (!q || !q.id) return 1;
+    const ov = bpMarksOverrides?.[q.id];
     if (ov !== undefined && ov !== null && ov !== '') {
       const n = Math.round(Number(ov));
-      if (n >= 1 && n <= 20) return n;
+      if (Number.isFinite(n) && n >= 1 && n <= 20) return n;
     }
-    return Number(q.marks) || 1;
+    const base = Number(q.marks);
+    return Number.isFinite(base) && base >= 1 ? Math.round(base) : 1;
   }
 
   function setPaperMarkOverride(q, rawVal) {
+    if (!q || !q.id) return;
     const clamped = Math.max(1, Math.min(20, Math.round(Number(rawVal) || 1)));
-    const prevTotal = validation.totalMarks;
+    const prevTotal = Number(validation?.totalMarks) || 0;
     const prevSynced =
       Number(bpDurationMinutes) === Math.max(15, Math.round(prevTotal * 1.5)) ||
-      Number(bpDurationMinutes) === Math.max(15, Math.round(Number(bpTargetMarks) * 1.5));
-    const nextOverrides = { ...bpMarksOverrides, [q.id]: clamped };
+      Number(bpDurationMinutes) === Math.max(15, Math.round((Number(bpTargetMarks) || 20) * 1.5));
+    const nextOverrides = { ...(bpMarksOverrides || {}), [q.id]: clamped };
     bpMarksOverrides = nextOverrides;
     if (selectedIds.includes(q.id)) {
-      const nextTotal = $questionsStore
-        .filter((item) => selectedIds.includes(item.id))
+      const nextTotal = safeQuestions
+        .filter((item) => item && selectedIds.includes(item.id))
         .reduce((acc, item) => acc + Number(nextOverrides[item.id] ?? item.marks ?? 1), 0);
       if (prevSynced) {
         bpDurationMinutes = Math.max(15, Math.round(nextTotal * 1.5));
@@ -641,22 +728,22 @@
   }
 
   function clearPaperMarkOverride(qid) {
-    const nextOverrides = { ...bpMarksOverrides };
+    const nextOverrides = { ...(bpMarksOverrides || {}) };
     delete nextOverrides[qid];
     bpMarksOverrides = nextOverrides;
   }
 
   let selectedQuestions = $derived(
-    $questionsStore
-      .filter((q) => selectedIds.includes(q.id))
-      .map((q) => ({ ...q, baseMarks: q.marks, marks: effectiveMark(q) }))
+    safeQuestions
+      .filter((q) => q && selectedIds.includes(q.id))
+      .map((q) => ({ ...q, baseMarks: Number(q.marks) || 1, marks: effectiveMark(q) }))
   );
 
   let bpTopicsForSubject = $derived(
     Array.from(
       new Set(
-        $questionsStore
-          .filter((q) => q.subject === blueprintSubject)
+        safeQuestions
+          .filter((q) => q && q.subject === blueprintSubject && q.topic)
           .map((q) => q.topic)
       )
     )
@@ -664,14 +751,15 @@
 
   let filteredBlueprintPool = $derived(
     blueprintPool.filter((q) => {
+      if (!q || !q.id) return false;
       if (bpSelectedOnly && !selectedIds.includes(q.id)) return false;
       if (bpTypeFilter === 'MCQ' && q.type !== 'MCQ') return false;
       if (bpTypeFilter === 'SHORT' && q.type !== 'SHORT') return false;
       if (bpTypeFilter === 'LONG' && q.type !== 'LONG') return false;
       if (bpTopicFilter !== 'All' && q.topic !== bpTopicFilter) return false;
-      const term = bpSearch.trim().toLowerCase();
+      const term = (bpSearch || '').trim().toLowerCase();
       if (term) {
-        const hay = `${q.id} ${q.topic} ${q.prompt}`.toLowerCase();
+        const hay = `${q.id || ''} ${q.topic || ''} ${q.prompt || ''}`.toLowerCase();
         if (!hay.includes(term)) return false;
       }
       return true;
@@ -681,53 +769,68 @@
   let validation = $derived.by(() => {
     const errors = [];
     const warnings = [];
-    const totalMarks = selectedQuestions.reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
-    const mcqQs = selectedQuestions.filter((q) => q.type === 'MCQ');
-    const shortQs = selectedQuestions.filter((q) => q.type === 'SHORT');
-    const longQs = selectedQuestions.filter((q) => q.type === 'LONG');
+    const sel = Array.isArray(selectedQuestions) ? selectedQuestions : [];
+    const targetM = Number(bpTargetMarks) || 20;
+    const req1 = Number(bpReq1m) || 0;
+    const req2 = Number(bpReq2m) || 0;
+    const req4 = Number(bpReq4m) || 0;
+    const cMin = Number(bpCoreMin) || 0;
+    const cMax = Number(bpCoreMax) || 100;
+
+    const totalMarks = sel.reduce((acc, q) => acc + (Number(q?.marks) || 0), 0);
+    const mcqQs = sel.filter((q) => q?.type === 'MCQ');
+    const shortQs = sel.filter((q) => q?.type === 'SHORT');
+    const longQs = sel.filter((q) => q?.type === 'LONG');
     const c1m = mcqQs.length;
     const c2m = shortQs.length;
     const c4m = longQs.length;
-    const m1m = mcqQs.reduce((acc, q) => acc + Number(q.marks || 0), 0);
-    const m2m = shortQs.reduce((acc, q) => acc + Number(q.marks || 0), 0);
-    const m4m = longQs.reduce((acc, q) => acc + Number(q.marks || 0), 0);
+    const m1m = mcqQs.reduce((acc, q) => acc + (Number(q?.marks) || 0), 0);
+    const m2m = shortQs.reduce((acc, q) => acc + (Number(q?.marks) || 0), 0);
+    const m4m = longQs.reduce((acc, q) => acc + (Number(q?.marks) || 0), 0);
 
-    const unapproved = selectedQuestions.filter((q) => q.status !== 'APPROVED').map((q) => q.id);
+    const unapproved = sel.filter((q) => q?.status !== 'APPROVED').map((q) => q?.id || '?');
     if (unapproved.length > 0) {
       errors.push(`Unapproved questions selected: ${unapproved.join(', ')}`);
     }
-    if (totalMarks !== Number(bpTargetMarks)) {
-      errors.push(`Total marks must be ${bpTargetMarks} (currently ${totalMarks}).`);
+    if (totalMarks !== targetM) {
+      errors.push(`Total marks must be ${targetM} (currently ${totalMarks}).`);
     }
-    if (c1m !== Number(bpReq1m) || c2m !== Number(bpReq2m) || c4m !== Number(bpReq4m)) {
+    if (c1m !== req1 || c2m !== req2 || c4m !== req4) {
       warnings.push(
-        `Custom section counts (${c1m}/${bpReq1m} MCQ, ${c2m}/${bpReq2m} SHORT, ${c4m}/${bpReq4m} LONG) — allowed when total equals ${bpTargetMarks}m.`
+        `Custom section counts (${c1m}/${req1} MCQ, ${c2m}/${req2} SHORT, ${c4m}/${req4} LONG) — allowed when total equals ${targetM}m.`
       );
     }
 
-    const coreTopics = activeBlueprint.coreTopics || [];
-    const coreMarks = selectedQuestions
-      .filter((q) => Boolean(q.isCoreTopic) || coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra'))
-      .reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
+    const coreTopics = Array.isArray(activeBlueprint?.coreTopics) ? activeBlueprint.coreTopics : [];
+    const coreMarks = sel
+      .filter(
+        (q) =>
+          Boolean(q?.isCoreTopic || q?.is_core_topic) ||
+          coreTopics.includes(q?.topic) ||
+          String(q?.chapter || '').includes('Algebra')
+      )
+      .reduce((acc, q) => acc + (Number(q?.marks) || 0), 0);
     const corePercent = totalMarks > 0 ? Math.round((coreMarks / totalMarks) * 100) : 0;
 
-    if (corePercent < Number(bpCoreMin) || corePercent > Number(bpCoreMax)) {
-      errors.push(`Core weight must be ${bpCoreMin}%–${bpCoreMax}% (currently ${corePercent}%).`);
+    if (corePercent < cMin || corePercent > cMax) {
+      errors.push(`Core weight must be ${cMin}%–${cMax}% (currently ${corePercent}%).`);
     }
 
     if (totalMarks > 0) {
       const chapMap = {};
-      for (const q of selectedQuestions) {
-        const ch = q.chapter || q.topic;
-        chapMap[ch] = (chapMap[ch] || 0) + Number(q.marks || 0);
+      for (const q of sel) {
+        const ch = q?.chapter || q?.topic || 'General';
+        chapMap[ch] = (chapMap[ch] || 0) + (Number(q?.marks) || 0);
       }
       for (const [ch, m] of Object.entries(chapMap)) {
         if (m / totalMarks > 0.5) {
           warnings.push(`Single chapter "${ch}" accounts for ${Math.round((m / totalMarks) * 100)}% (>50%) of total marks.`);
         }
       }
-      const easyCount = selectedQuestions.filter((q) => q.difficulty === 'Easy').length;
-      const hardMarks = selectedQuestions.filter((q) => q.difficulty === 'Hard').reduce((a, q) => a + Number(q.marks || 0), 0);
+      const easyCount = sel.filter((q) => q?.difficulty === 'Easy').length;
+      const hardMarks = sel
+        .filter((q) => q?.difficulty === 'Hard')
+        .reduce((a, q) => a + (Number(q?.marks) || 0), 0);
       if (easyCount === 0) warnings.push('Difficulty imbalance: 0 Easy questions selected.');
       if (hardMarks / totalMarks > 0.6) warnings.push('Difficulty imbalance: Hard questions exceed 60% of total marks.');
     }
@@ -766,12 +869,19 @@
     paperPublishedMsg = '';
   }
 
-  function switchBlueprintSubject(subj) {
-    blueprintSubject = subj;
+  function clearBlueprintSelection() {
     selectedIds = [];
-    bpTopicFilter = 'All';
+    bpMarksOverrides = {};
+    bpSelectedOnly = false;
     paperPublishedMsg = '';
     autoSelectNotice = '';
+    bpErrorMsg = '';
+  }
+
+  function switchBlueprintSubject(subj) {
+    blueprintSubject = subj;
+    clearBlueprintSelection();
+    bpTopicFilter = 'All';
   }
 
   function toggleQuestionSelection(id) {
@@ -819,12 +929,15 @@
       bpReq4m = synced.reqLong;
     }
 
-    const bp = activeBlueprint;
-    const approvedPool = $questionsStore.filter(
-      (q) => q.status === 'APPROVED' && q.subject === bp.subject
+    const bp = activeBlueprint || BP_CBSE_10_MATH_20;
+    const approvedPool = safeQuestions.filter(
+      (q) => q && q.status === 'APPROVED' && q.subject === bp.subject
     );
-    const coreTopics = bp.coreTopics || [];
-    const isCoreQ = (q) => Boolean(q.isCoreTopic) || coreTopics.includes(q.topic) || (q.chapter || '').includes('Algebra');
+    const coreTopics = Array.isArray(bp?.coreTopics) ? bp.coreTopics : [];
+    const isCoreQ = (q) =>
+      Boolean(q?.isCoreTopic || q?.is_core_topic) ||
+      coreTopics.includes(q?.topic) ||
+      String(q?.chapter || '').includes('Algebra');
 
     const coreTarget = Math.round(target * 0.4);
     const chosen = [];
@@ -932,22 +1045,29 @@
       } else if (res.data?.paper_id) {
         backendPaperIds = [res.data.paper_id];
       }
-    } catch {
-      // Graceful local state fallback if backend is offline
+    } catch (err) {
+      if (err?.response) {
+        const detail = err.response?.data?.detail;
+        bpErrorMsg =
+          (typeof detail === 'string' && detail) ||
+          (Array.isArray(detail?.errors) && detail.errors.join(' ')) ||
+          `Server returned HTTP ${err.response.status} while publishing paper.`;
+        return;
+      }
+      bpErrorMsg = 'Backend unreachable — paper saved locally in browser cache.';
     }
 
     const fallbackId = `PV_${Date.now()}`;
-    const primaryPaperId = backendPaperIds[0] || fallbackId;
     activePapersStore.update((current) => {
-      const updated = { ...current };
+      const updated = { ...(current || {}) };
       batchesToAssign.forEach((b, idx) => {
         updated[b] = {
-          id: backendPaperIds[idx] || primaryPaperId,
+          id: backendPaperIds[idx] || `${fallbackId}_${idx}`,
           batch: b,
           title: bpTitle,
           subject: blueprintSubject,
-          totalMarks: Number(bpTargetMarks),
-          durationMinutes: Number(bpDurationMinutes),
+          totalMarks: Number(validation.totalMarks) || Number(bpTargetMarks),
+          durationMinutes: Number(bpDurationMinutes) || 30,
           durationSeconds,
           questions: cleanQuestions
         };
@@ -955,12 +1075,12 @@
       return updated;
     });
     const newEntries = batchesToAssign.map((b, idx) => ({
-      id: backendPaperIds[idx] || primaryPaperId,
+      id: backendPaperIds[idx] || `${fallbackId}_${idx}`,
       batch: b,
       title: bpTitle,
       subject: blueprintSubject,
-      totalMarks: Number(bpTargetMarks),
-      durationMinutes: Number(bpDurationMinutes),
+      totalMarks: Number(validation.totalMarks) || Number(bpTargetMarks),
+      durationMinutes: Number(bpDurationMinutes) || 30,
       durationSeconds,
       questions: cleanQuestions
     }));
@@ -1291,6 +1411,15 @@
                   ></textarea>
                 </div>
               </div>
+              {#if newType === 'MCQ'}
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 p-3 rounded-lg bg-indigo-50/50 border border-indigo-200">
+                  <div class="sm:col-span-2 text-[11px] font-semibold text-indigo-800">MCQ Options (A, B, C, D)</div>
+                  <input type="text" bind:value={newOptA} placeholder="Option A (e.g. (A) 60)" aria-label="Option A" class="rounded border border-slate-300 px-2.5 py-1.5 text-xs bg-white" />
+                  <input type="text" bind:value={newOptB} placeholder="Option B (e.g. (B) 30)" aria-label="Option B" class="rounded border border-slate-300 px-2.5 py-1.5 text-xs bg-white" />
+                  <input type="text" bind:value={newOptC} placeholder="Option C (e.g. (C) 90)" aria-label="Option C" class="rounded border border-slate-300 px-2.5 py-1.5 text-xs bg-white" />
+                  <input type="text" bind:value={newOptD} placeholder="Option D (e.g. (D) 120)" aria-label="Option D" class="rounded border border-slate-300 px-2.5 py-1.5 text-xs bg-white" />
+                </div>
+              {/if}
               <div class="flex justify-end">
                 <button
                   type="submit"
@@ -1664,6 +1793,12 @@
 
   <!-- TAB 2: BLUEPRINT & PAPER CHECK -->
   {:else if activeTab === 'blueprint'}
+    {#if bpErrorMsg}
+      <div class="mb-4 px-4 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs font-medium flex items-center justify-between gap-2">
+        <span>{bpErrorMsg}</span>
+        <button type="button" onclick={() => (bpErrorMsg = '')} class="font-bold opacity-70 hover:opacity-100 cursor-pointer">×</button>
+      </div>
+    {/if}
     <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
       <div class="lg:col-span-2 bg-white rounded-xl border border-slate-200 shadow-sm p-5 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1734,6 +1869,16 @@
           >
             Selected Only ({selectedIds.length})
           </button>
+
+          {#if selectedIds.length > 0}
+            <button
+              type="button"
+              onclick={clearBlueprintSelection}
+              class="px-2.5 py-1 rounded-md bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 font-semibold cursor-pointer"
+            >
+              Clear Selection
+            </button>
+          {/if}
 
           <button
             type="button"

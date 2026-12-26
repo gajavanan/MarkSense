@@ -10,6 +10,7 @@ from app.ai_evaluator import (
     is_gibberish_answer,
     round_half,
 )
+from app.analytics import ensure_mcq_options
 
 PLACEHOLDER_KEY = "your_gemini_api_key_here"
 
@@ -306,9 +307,8 @@ def generate_questions_with_gemini(
                 for idx, item in enumerate(parsed[:count]):
                     req_m = explicit_marks if explicit_marks is not None else (int(item["marks"]) if item.get("marks") else None)
                     norm_type, norm_marks = _normalize_marks_and_type(item.get("type") or types_list[idx % len(types_list)], req_m)
-                    opts = item.get("options") if norm_type == "MCQ" else None
-                    if norm_type == "MCQ" and (not isinstance(opts, list) or len(opts) != 4):
-                        opts = ["(A) Option A", "(B) Option B", "(C) Option C", "(D) Option D"]
+                    ans_str = str(item.get("answer_key") or "")
+                    opts = ensure_mcq_options(norm_type, item.get("options"), ans_str)
                     cleaned.append(
                         {
                             "id": f"AIQ-{int(time.time() * 1000) % 100000}-{idx + 1}",
@@ -320,7 +320,7 @@ def generate_questions_with_gemini(
                             "difficulty": item.get("difficulty") or difficulty,
                             "prompt": str(item.get("prompt") or ""),
                             "options": opts,
-                            "answer_key": str(item.get("answer_key") or ""),
+                            "answer_key": ans_str,
                             "explanation": str(item.get("explanation") or ""),
                             "marking_scheme": _ensure_marking_scheme_sum(item.get("marking_scheme"), norm_marks),
                             "status": "PENDING",
@@ -429,7 +429,7 @@ def generate_smart_paper_with_gemini(
                             "topic": q.get("topic") or chapters[idx % len(chapters)],
                             "difficulty": q.get("difficulty") or "Medium",
                             "prompt": str(q.get("prompt") or ""),
-                            "options": q.get("options") if nt == "MCQ" else None,
+                            "options": ensure_mcq_options(nt, q.get("options"), q.get("answer_key")),
                             "answerKey": str(q.get("answer_key") or ""),
                             "explanation": str(q.get("explanation") or ""),
                             "markingScheme": _ensure_marking_scheme_sum(q.get("marking_scheme"), nm),

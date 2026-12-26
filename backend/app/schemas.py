@@ -65,6 +65,7 @@ class QuestionUpdate(BaseModel):
     marks: Optional[int] = Field(default=None, ge=1, le=20)
     marking_scheme: Optional[List[dict]] = None
     prompt: Optional[str] = None
+    options: Optional[List[str]] = None
     answer_key: Optional[str] = None
     difficulty: Optional[str] = None
     type: Optional[str] = None
@@ -80,18 +81,18 @@ class ApproveAllQuestionsRequest(BaseModel):
 
 class QuestionTeacherOut(BaseModel):
     id: str
-    subject: str
-    chapter: str
-    topic: str
-    type: str
-    marks: int
-    difficulty: str
-    status: str
+    subject: str = "Mathematics"
+    chapter: str = "General"
+    topic: str = "General"
+    type: str = "SHORT"
+    marks: int = 1
+    difficulty: str = "Medium"
+    status: str = "PENDING"
     source: str = "manual"
     is_core_topic: bool = False
-    prompt: str
+    prompt: str = ""
     options: Optional[List[str]] = None
-    answer_key: str
+    answer_key: str = ""
     marking_scheme: List[Any] = []
 
 

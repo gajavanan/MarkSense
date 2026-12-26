@@ -1,11 +1,13 @@
+import time
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Question, User
-from app.security import get_optional_current_user
+from app.analytics import ensure_mcq_options
+from app.models import PaperQuestion, PaperVersion, Question, User
+from app.security import get_optional_current_user, require_teacher
 from app.services.gemini_service import (
     extract_syllabus_with_gemini,
     generate_questions_with_gemini,
@@ -50,6 +52,33 @@ class SmartPaperGenerateIn(BaseModel):
 class TeacherInsightsIn(BaseModel):
     subject: str = "All"
     batch_analytics_summary: Dict[str, Any] = {}
+
+
+class SmartPaperPublishQuestionIn(BaseModel):
+    id: Optional[str] = None
+    subject: Optional[str] = None
+    chapter: Optional[str] = None
+    topic: Optional[str] = None
+    type: str = "SHORT"
+    marks: int = 2
+    difficulty: str = "Medium"
+    prompt: str
+    options: Optional[List[str]] = None
+    answer_key: Optional[str] = None
+    answerKey: Optional[str] = None
+    marking_scheme: Optional[List[Any]] = None
+    markingScheme: Optional[List[Any]] = None
+
+
+class SmartPaperPublishIn(BaseModel):
+    title: str
+    subject: str = "Mathematics"
+    batch: str = "Batch B"
+    duration_minutes: int = 30
+    total_marks: Optional[int] = None
+    status: str = "PUBLISHED"
+    question_ids: Optional[List[str]] = None
+    questions: List[SmartPaperPublishQuestionIn] = []
 
 
 @router.get("/status")
@@ -114,6 +143,7 @@ def generate_questions(
         q["source"] = norm_source
         q["is_core_topic"] = bool(payload.is_core_topic)
         q["status"] = "PENDING"
+        q["options"] = ensure_mcq_options(q.get("type"), q.get("options"), q.get("answer_key"))
     if payload.save_to_bank:
         for q in items:
             if not db.query(Question).filter(Question.id == q["id"]).first():
@@ -167,6 +197,151 @@ def smart_generate_paper(
         core_weight_percent=payload.core_weight_percent,
         focus_chapters=payload.focus_chapters,
     )
+
+
+def _normalize_target_batches(raw_batch: str) -> List[str]:
+    low = str(raw_batch or "Both").strip().lower()
+    if low in {"all", "both", "both batches", "all batches"}:
+        return ["Batch A", "Batch B"]
+    short = low.replace("batch ", "").strip()
+    if short == "a":
+        return ["Batch A"]
+    if short == "b":
+        return ["Batch B"]
+    return [raw_batch.strip() or "Batch A"]
+
+
+@router.post("/smart-paper/publish")
+def publish_smart_paper(
+    payload: SmartPaperPublishIn,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    if not payload.questions and not payload.question_ids:
+        raise HTTPException(status_code=400, detail="Smart paper has no questions to publish.")
+
+    ts = int(time.time() * 1000)
+    persisted_qs: List[tuple[Question, int]] = []
+
+    if payload.questions:
+        for idx, item in enumerate(payload.questions, start=1):
+            q_marks = max(1, min(20, int(item.marks or 1)))
+            q_type = str(item.type or "SHORT").strip().upper()
+            if q_type not in {"MCQ", "SHORT", "LONG"}:
+                q_type = "LONG" if q_marks >= 4 else ("MCQ" if q_marks == 1 else "SHORT")
+            raw_id = str(item.id or "").strip()
+            existing = db.query(Question).filter(Question.id == raw_id).first() if raw_id else None
+            if existing:
+                persisted_qs.append((existing, q_marks))
+                continue
+
+            new_id = raw_id if (raw_id and not raw_id.startswith("SP-")) else f"SPQ_{ts}_{idx}"
+            if db.query(Question).filter(Question.id == new_id).first():
+                new_id = f"SPQ_{ts}_{idx}_{q_marks}"
+
+            ans_key = (item.answer_key or item.answerKey or "Refer to marking scheme.").strip()
+            raw_scheme = item.marking_scheme or item.markingScheme or []
+            norm_scheme = []
+            for s in raw_scheme:
+                if isinstance(s, dict):
+                    norm_scheme.append(
+                        {"step": str(s.get("step") or s.get("criterion") or "Step"), "marks": float(s.get("marks") or 0)}
+                    )
+                elif s:
+                    norm_scheme.append({"step": str(s), "marks": 0.0})
+            if not norm_scheme:
+                norm_scheme = [{"step": "Complete accurate CBSE answer", "marks": float(q_marks)}]
+
+            q_opts = ensure_mcq_options(q_type, item.options, ans_key)
+            q_row = Question(
+                id=new_id,
+                subject=item.subject or payload.subject or "Mathematics",
+                chapter=item.chapter or item.topic or "General",
+                topic=item.topic or item.chapter or "General",
+                type=q_type,
+                marks=q_marks,
+                difficulty=item.difficulty or "Medium",
+                status="APPROVED",
+                source="ai_syllabus",
+                is_core_topic=False,
+                prompt=str(item.prompt or "").strip(),
+                options=q_opts,
+                answer_key=ans_key,
+                marking_scheme=norm_scheme,
+                author_id=teacher.id,
+            )
+            db.add(q_row)
+            persisted_qs.append((q_row, q_marks))
+    else:
+        qids = list(dict.fromkeys(str(q).strip() for q in (payload.question_ids or []) if str(q).strip()))
+        rows = db.query(Question).filter(Question.id.in_(qids)).all()
+        found = {str(r.id): r for r in rows}
+        missing = [qid for qid in qids if qid not in found]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Question IDs not found in database: {missing}")
+        persisted_qs = [(found[qid], int(found[qid].marks or 1)) for qid in qids]
+
+    total_marks = int(payload.total_marks or sum(m for _, m in persisted_qs))
+    eff_duration = max(15, int(payload.duration_minutes or round(total_marks * 1.5)))
+    batches = _normalize_target_batches(payload.batch)
+
+    created_ids: List[str] = []
+    for idx_b, b_name in enumerate(batches):
+        pid = f"PV_{ts}_{idx_b}"
+        pv = PaperVersion(
+            id=pid,
+            title=payload.title.strip() or f"CBSE Class 10 {payload.subject} — Smart Assessment",
+            subject=payload.subject or "Mathematics",
+            batch=b_name,
+            duration_minutes=eff_duration,
+            total_marks=total_marks,
+            status="PUBLISHED",
+            is_active=True,
+            is_completed_batch_test=False,
+            published_by=teacher.id,
+        )
+        db.add(pv)
+        for order_idx, (q_row, q_marks) in enumerate(persisted_qs, start=1):
+            db.add(
+                PaperQuestion(
+                    paper_id=pid,
+                    question_id=q_row.id,
+                    order_index=order_idx,
+                    marks_override=q_marks,
+                )
+            )
+        created_ids.append(pid)
+
+    db.commit()
+    serialized_questions = [
+        {
+            "id": str(q_row.id),
+            "subject": q_row.subject,
+            "chapter": q_row.chapter,
+            "topic": q_row.topic,
+            "type": q_row.type,
+            "marks": q_marks,
+            "difficulty": q_row.difficulty,
+            "prompt": q_row.prompt,
+            "options": ensure_mcq_options(q_row.type, q_row.options, q_row.answer_key) or [],
+        }
+        for q_row, q_marks in persisted_qs
+    ]
+
+    return {
+        "ok": True,
+        "status": "PUBLISHED",
+        "paper_id": created_ids[0],
+        "paper_ids": created_ids,
+        "title": payload.title.strip(),
+        "subject": payload.subject,
+        "batch": batches[0] if len(batches) == 1 else "Both Batches",
+        "batches": batches,
+        "total_marks": total_marks,
+        "duration_minutes": eff_duration,
+        "duration_seconds": eff_duration * 60,
+        "questions": serialized_questions,
+    }
 
 
 @router.post("/insights")

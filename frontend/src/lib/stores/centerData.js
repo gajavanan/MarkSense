@@ -64,9 +64,15 @@ function loadQuestions() {
     if (!raw) return seeded;
     const saved = JSON.parse(raw);
     if (!Array.isArray(saved) || saved.length === 0) return seeded;
-    const savedIds = new Set(saved.map((q) => q?.id).filter(Boolean));
-    const missingSeeded = seeded.filter((q) => !savedIds.has(q.id));
-    return [...saved, ...missingSeeded];
+    const seen = new Set();
+    const cleanSaved = [];
+    for (const item of saved) {
+      if (!item || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      cleanSaved.push(item);
+    }
+    const missingSeeded = seeded.filter((q) => q?.id && !seen.has(q.id));
+    return [...cleanSaved, ...missingSeeded];
   } catch {
     return seeded;
   }
@@ -266,9 +272,21 @@ export function normalizeQuestionRecord(q) {
       : Array.isArray(q.rubric)
         ? q.rubric.map((r) => ({ step: r.criterion || r.step || 'Step', marks: Number(r.marks) || 0 }))
         : [];
+  const rawOpts = q.options;
+  let parsedOptions = [];
+  if (Array.isArray(rawOpts)) {
+    parsedOptions = rawOpts.map((o) => String(o ?? '').trim()).filter(Boolean);
+  } else if (typeof rawOpts === 'string' && rawOpts.trim()) {
+    try {
+      const jp = JSON.parse(rawOpts);
+      if (Array.isArray(jp)) parsedOptions = jp.map((o) => String(o ?? '').trim()).filter(Boolean);
+    } catch {
+      parsedOptions = rawOpts.split('\n').map((o) => o.trim()).filter(Boolean);
+    }
+  }
   return {
     ...q,
-    id: q.id,
+    id: String(q.id).trim(),
     subject: q.subject || 'Mathematics',
     chapter: q.chapter || q.topic || 'General',
     topic: q.topic || 'General',
@@ -279,24 +297,47 @@ export function normalizeQuestionRecord(q) {
     source,
     isCoreTopic: Boolean(q.isCoreTopic ?? q.is_core_topic ?? false),
     prompt: q.prompt || '',
-    options: Array.isArray(q.options) ? q.options : [],
+    options: parsedOptions,
     answerKey: q.answerKey ?? q.answer_key ?? '',
     markingScheme: scheme
   };
 }
 
-export function mergeQuestionsIntoStore(incoming) {
-  if (!Array.isArray(incoming) || incoming.length === 0) return;
+export function mergeQuestionsIntoStore(incoming, { authoritative = false } = {}) {
+  if (!Array.isArray(incoming)) return;
+  if (!authoritative && incoming.length === 0) return;
+
   questionsStore.update((current) => {
-    const byId = new Map();
-    const order = [];
-    // Put newly synced incoming items first when not present, keeping backend authoritative
+    const prevById = new Map();
+    const prevOrder = [];
     for (const raw of current || []) {
       const q = normalizeQuestionRecord(raw);
       if (!q?.id) continue;
-      byId.set(q.id, q);
-      order.push(q.id);
+      prevById.set(q.id, q);
+      prevOrder.push(q.id);
     }
+
+    if (authoritative) {
+      // Backend list is the single source of truth — drop stale/temp local IDs
+      const seen = new Set();
+      const liveList = [];
+      for (const raw of incoming) {
+        const q = normalizeQuestionRecord(raw);
+        if (!q?.id || seen.has(q.id)) continue;
+        seen.add(q.id);
+        const existing = prevById.get(q.id);
+        liveList.push({
+          ...(existing || {}),
+          ...q,
+          id: String(q.id),
+          source: q.source || existing?.source || 'manual',
+          isCoreTopic: Boolean(q.isCoreTopic ?? existing?.isCoreTopic ?? false)
+        });
+      }
+      return liveList;
+    }
+
+    const byId = new Map(prevById);
     const newIds = [];
     for (const raw of incoming) {
       const q = normalizeQuestionRecord(raw);
@@ -306,6 +347,7 @@ export function mergeQuestionsIntoStore(incoming) {
         byId.set(q.id, {
           ...existing,
           ...q,
+          id: String(q.id),
           source: q.source || existing.source || 'manual',
           isCoreTopic: q.isCoreTopic || existing.isCoreTopic || false
         });
@@ -314,12 +356,16 @@ export function mergeQuestionsIntoStore(incoming) {
         newIds.push(q.id);
       }
     }
-    return [...newIds.reverse(), ...order].map((id) => byId.get(id)).filter(Boolean);
+    return [...newIds.reverse(), ...prevOrder].map((id) => byId.get(id)).filter(Boolean);
   });
 }
 
 export const auditLogStore = writable(structuredClone(INITIAL_AUDIT_LOG));
-export const questionsStore = writable(loadQuestions().map((q) => normalizeQuestionRecord(q)));
+export const questionsStore = writable(
+  loadQuestions()
+    .map((q) => normalizeQuestionRecord(q))
+    .filter((q) => q && q.id)
+);
 export const topicNotesStore = writable(structuredClone(INITIAL_TOPIC_NOTES));
 export const completedTestsStore = writable(structuredClone(COMPLETED_BATCH_TESTS));
 export const activePapersStore = writable(structuredClone(ACTIVE_PAPERS_BY_BATCH));

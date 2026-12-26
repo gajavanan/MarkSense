@@ -78,6 +78,7 @@ class PaperVersion(Base):
     batch = Column(String, nullable=False, index=True)
     duration_minutes = Column(Integer, default=30)
     total_marks = Column(Integer, default=20)
+    status = Column(String, default="PUBLISHED")
     is_active = Column(Boolean, default=True)
     is_completed_batch_test = Column(Boolean, default=False)
     published_by = Column(String, ForeignKey("users.id"), nullable=True)

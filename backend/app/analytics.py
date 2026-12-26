@@ -1,5 +1,102 @@
+import json
 from typing import List, Dict, Any, Optional
 from sqlalchemy import func
+
+
+def parse_options_list(raw_options: Any) -> List[str]:
+    """Safely parse question options stored as a list, JSON string, or newline-delimited string."""
+    if raw_options is None:
+        return []
+    if isinstance(raw_options, list):
+        return [str(o).strip() for o in raw_options if o is not None and str(o).strip()]
+    if isinstance(raw_options, str):
+        txt = raw_options.strip()
+        if not txt:
+            return []
+        try:
+            parsed = json.loads(txt)
+            if isinstance(parsed, list):
+                return [str(o).strip() for o in parsed if o is not None and str(o).strip()]
+        except Exception:
+            pass
+        return [line.strip() for line in txt.splitlines() if line.strip()]
+    return []
+
+
+def _has_option_prefix(opt: str) -> bool:
+    s = opt.strip()
+    return (
+        len(s) >= 2
+        and (
+            (s.startswith("(") and len(s) >= 3 and s[1].upper() in "ABCD" and s[2] == ")")
+            or (s[0].upper() in "ABCD" and s[1] in ").:")
+        )
+    )
+
+
+def ensure_mcq_options(
+    question_type: Optional[str],
+    options: Any,
+    correct_answer: Optional[str] = "",
+) -> Optional[List[str]]:
+    """Ensure every MCQ has 4 distinct non-empty options including correct_answer."""
+    parsed = parse_options_list(options)
+    if str(question_type or "").strip().upper() != "MCQ":
+        return parsed if parsed else None
+
+    deduped: List[str] = []
+    seen_low = set()
+    for o in parsed:
+        low = o.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            deduped.append(o)
+
+    if len(deduped) >= 4:
+        return deduped[:4]
+
+    ans_clean = str(correct_answer or "").strip()
+    if ans_clean and ans_clean.lower() not in seen_low:
+        deduped.insert(0, ans_clean)
+        seen_low.add(ans_clean.lower())
+
+    # Build plausible distractors (numeric near-misses if numeric answer, else generic CBSE distractors)
+    distractors: List[str] = []
+    if ans_clean:
+        import re
+
+        m_num = re.fullmatch(r"[-+]?\d+(?:\.\d+)?", ans_clean.replace("(", "").replace(")", "").replace("A", "").replace("B", "").replace("C", "").replace("D", "").strip())
+        if m_num:
+            num = float(m_num.group(0))
+            is_int = num.is_integer()
+            for delta in (2, -2, 4, 1, -1, 5):
+                cand = num + delta
+                if is_int:
+                    distractors.append(str(int(round(cand))))
+                else:
+                    distractors.append(f"{cand:.2f}".rstrip("0").rstrip("."))
+
+    distractors.extend(
+        [
+            "Cannot be determined from the given data",
+            "None of the above",
+            "Both values are equal to zero",
+            "Half of the correct value",
+            "Twice the correct value",
+        ]
+    )
+
+    for d in distractors:
+        if len(deduped) >= 4:
+            break
+        if d.lower() not in seen_low:
+            seen_low.add(d.lower())
+            deduped.append(d)
+
+    labels = ["(A)", "(B)", "(C)", "(D)"]
+    if any(_has_option_prefix(o) for o in deduped):
+        return deduped[:4]
+    return [f"{labels[idx]} {opt}" for idx, opt in enumerate(deduped[:4])]
 
 
 def _normalize_eval_stage(status: Optional[str], eval_status: Optional[str], released: bool) -> str:
@@ -265,25 +362,29 @@ def validate_blueprint(
     overrides = marks_overrides or {}
 
     def _eff_marks(q: Any) -> int:
-        val = overrides.get(q.id, q.marks)
-        return max(1, int(val or 1))
+        raw_ov = overrides.get(q.id, None)
+        val = raw_ov if raw_ov is not None else getattr(q, "marks", None)
+        try:
+            return max(1, int(val)) if val is not None else 1
+        except (TypeError, ValueError):
+            return 1
 
     errors: List[str] = []
     warnings: List[str] = []
 
-    unapproved = [q.id for q in questions if q.status != "APPROVED"]
+    unapproved = [q.id for q in questions if str(getattr(q, "status", None) or "PENDING").upper() != "APPROVED"]
     if unapproved:
         errors.append(f"Unapproved questions included: {', '.join(unapproved)}")
 
     total_marks = sum(_eff_marks(q) for q in questions)
-    target_total = r["target_total_marks"]
+    target_total = int(r.get("target_total_marks", 20) or 20)
     if total_marks != target_total:
         errors.append(f"Total marks must be {target_total} (got {total_marks})")
 
     # Count sections by question type so LONG questions can carry 4m, 5m, 10m, or custom marks
-    c_1m = sum(1 for q in questions if str(q.type).upper() == "MCQ")
-    c_2m = sum(1 for q in questions if str(q.type).upper() == "SHORT")
-    c_4m = sum(1 for q in questions if str(q.type).upper() == "LONG")
+    c_1m = sum(1 for q in questions if str(getattr(q, "type", None) or "").upper() == "MCQ")
+    c_2m = sum(1 for q in questions if str(getattr(q, "type", None) or "").upper() == "SHORT")
+    c_4m = sum(1 for q in questions if str(getattr(q, "type", None) or "").upper() == "LONG")
 
     section_counts_match_standard = (
         c_1m == r["req_1m_mcq"] and c_2m == r["req_2m_short"] and c_4m == r["req_4m_long"]
@@ -300,12 +401,14 @@ def validate_blueprint(
             f"Custom mark distribution used ({c_1m} MCQ, {c_2m} SHORT, {c_4m} LONG = {total_marks}m)."
         )
 
-    subject = r.get("subject") or (questions[0].subject if questions else "Mathematics")
+    subject = r.get("subject") or (getattr(questions[0], "subject", "Mathematics") if questions else "Mathematics")
     core_set = CORE_MATH_TOPICS if subject == "Mathematics" else CORE_SCI_TOPICS
     core_marks = sum(
         _eff_marks(q)
         for q in questions
-        if bool(getattr(q, "is_core_topic", False)) or q.topic in core_set or "Algebra" in (q.chapter or "")
+        if bool(getattr(q, "is_core_topic", False))
+        or (getattr(q, "topic", None) or "") in core_set
+        or "Algebra" in (getattr(q, "chapter", None) or "")
     )
     core_weight_percent = round((core_marks / total_marks) * 100) if total_marks > 0 else 0
     if core_weight_percent < r["core_weight_min"] or core_weight_percent > r["core_weight_max"]:
@@ -318,7 +421,7 @@ def validate_blueprint(
     if total_marks > 0:
         chapter_marks: Dict[str, int] = {}
         for q in questions:
-            ch = q.chapter or q.topic
+            ch = getattr(q, "chapter", None) or getattr(q, "topic", None) or "General"
             chapter_marks[ch] = chapter_marks.get(ch, 0) + _eff_marks(q)
         for ch, m in chapter_marks.items():
             if (m / total_marks) > 0.50:
@@ -326,8 +429,8 @@ def validate_blueprint(
                     f"Single chapter '{ch}' accounts for {round((m / total_marks) * 100)}% (>50%) of total marks."
                 )
 
-        easy_count = sum(1 for q in questions if q.difficulty == "Easy")
-        hard_marks = sum(_eff_marks(q) for q in questions if q.difficulty == "Hard")
+        easy_count = sum(1 for q in questions if (getattr(q, "difficulty", None) or "") == "Easy")
+        hard_marks = sum(_eff_marks(q) for q in questions if (getattr(q, "difficulty", None) or "") == "Hard")
         if easy_count == 0:
             warnings.append("Difficulty imbalance: 0 Easy questions selected.")
         if (hard_marks / total_marks) > 0.60:

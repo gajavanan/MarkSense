@@ -38,6 +38,8 @@ from app.analytics import (
     compute_topic_estimate,
     generate_practice_recommendations,
     collect_unified_students,
+    ensure_mcq_options,
+    parse_options_list,
 )
 
 router = APIRouter(prefix="/teacher", tags=["Teacher"])
@@ -52,21 +54,36 @@ def list_teacher_students(
 
 
 def _serialize_question(q: Question) -> QuestionTeacherOut:
+    raw_marks = getattr(q, "marks", None)
+    try:
+        safe_marks = max(1, min(20, int(raw_marks))) if raw_marks is not None else 1
+    except (TypeError, ValueError):
+        safe_marks = 1
+    raw_source = str(getattr(q, "source", None) or "manual").strip().lower()
+    safe_source = raw_source if raw_source in {"manual", "ai_syllabus"} else "manual"
+    raw_status = str(getattr(q, "status", None) or "PENDING").strip().upper()
+    safe_status = raw_status if raw_status in {"APPROVED", "PENDING"} else "PENDING"
+    q_type = str(getattr(q, "type", None) or "SHORT").upper()
+    q_ans = str(getattr(q, "answer_key", None) or "")
+    safe_opts = ensure_mcq_options(q_type, getattr(q, "options", None), q_ans)
+    raw_scheme = getattr(q, "marking_scheme", None)
+    safe_scheme = raw_scheme if isinstance(raw_scheme, list) else []
+
     return QuestionTeacherOut(
-        id=q.id,
-        subject=q.subject,
-        chapter=q.chapter,
-        topic=q.topic,
-        type=q.type,
-        marks=q.marks,
-        difficulty=q.difficulty,
-        status=q.status,
-        source=getattr(q, "source", None) or "manual",
+        id=str(q.id),
+        subject=str(getattr(q, "subject", None) or "Mathematics"),
+        chapter=str(getattr(q, "chapter", None) or getattr(q, "topic", None) or "General"),
+        topic=str(getattr(q, "topic", None) or "General"),
+        type=q_type,
+        marks=safe_marks,
+        difficulty=str(getattr(q, "difficulty", None) or "Medium"),
+        status=safe_status,
+        source=safe_source,
         is_core_topic=bool(getattr(q, "is_core_topic", False)),
-        prompt=q.prompt,
-        options=q.options,
-        answer_key=q.answer_key,
-        marking_scheme=q.marking_scheme or [],
+        prompt=str(getattr(q, "prompt", None) or ""),
+        options=safe_opts,
+        answer_key=q_ans,
+        marking_scheme=safe_scheme,
     )
 
 
@@ -89,19 +106,21 @@ def create_question(
     norm_source = str(payload.source or "manual").lower()
     if norm_source not in {"manual", "ai_syllabus"}:
         norm_source = "manual"
+    norm_type = str(payload.type or "SHORT").upper()
+    safe_opts = ensure_mcq_options(norm_type, payload.options, payload.answer_key)
     q = Question(
         id=qid,
         subject=payload.subject,
         chapter=payload.chapter,
         topic=payload.topic,
-        type=payload.type,
+        type=norm_type,
         marks=payload.marks,
         difficulty=payload.difficulty,
         status=norm_status,
         source=norm_source,
         is_core_topic=bool(payload.is_core_topic),
         prompt=payload.prompt,
-        options=payload.options,
+        options=safe_opts,
         answer_key=payload.answer_key,
         marking_scheme=payload.marking_scheme,
         author_id=teacher.id,
@@ -191,7 +210,11 @@ def update_question(
     if payload.difficulty is not None:
         q.difficulty = payload.difficulty
     if payload.type is not None:
-        q.type = payload.type
+        q.type = str(payload.type).upper()
+    if payload.options is not None:
+        q.options = ensure_mcq_options(q.type, payload.options, q.answer_key)
+    elif str(q.type or "").upper() == "MCQ":
+        q.options = ensure_mcq_options("MCQ", q.options, q.answer_key)
     if payload.status is not None:
         q.status = str(payload.status).upper()
     if payload.source is not None:
@@ -276,10 +299,11 @@ def list_teacher_papers(
 
     out = []
     for p in papers:
+        p_batch = p.batch or "Both Batches"
         target_students = (
             all_students
-            if p.batch in {"Both", "Both Batches", "All"}
-            else [s for s in all_students if s.batch == p.batch]
+            if p_batch in {"Both", "Both Batches", "All"}
+            else [s for s in all_students if s.batch == p_batch]
         )
         submitted_atts = (
             db.query(Attempt)
@@ -293,9 +317,9 @@ def list_teacher_papers(
         pending = [
             {
                 "id": s.id,
-                "login_id": s.login_id,
-                "name": s.name,
-                "batch": s.batch,
+                "login_id": s.login_id or s.id,
+                "name": s.name or s.id,
+                "batch": s.batch or "Batch A",
             }
             for s in target_students
             if s.id not in submitted_ids
@@ -303,12 +327,12 @@ def list_teacher_papers(
         attended_count = len([s for s in target_students if s.id in submitted_ids])
         out.append(
             {
-                "id": p.id,
-                "title": p.title,
-                "subject": p.subject,
-                "batch": p.batch,
-                "duration_minutes": p.duration_minutes,
-                "total_marks": p.total_marks,
+                "id": str(p.id),
+                "title": p.title or str(p.id),
+                "subject": p.subject or "Mathematics",
+                "batch": p_batch,
+                "duration_minutes": int(p.duration_minutes or 30),
+                "total_marks": int(p.total_marks or 20),
                 "created_at": p.created_at,
                 "attended_count": attended_count,
                 "pending_count": len(pending),
@@ -324,9 +348,17 @@ def validate_paper(
     teacher: User = Depends(require_teacher),
     db: Session = Depends(get_db),
 ):
-    qs = db.query(Question).filter(Question.id.in_(payload.question_ids)).all()
-    if len(qs) != len(payload.question_ids):
-        raise HTTPException(status_code=400, detail="One or more question IDs not found")
+    if not payload.question_ids:
+        return validate_blueprint([], payload.rules, payload.question_marks_overrides)
+    unique_ids = list(dict.fromkeys(str(qid).strip() for qid in payload.question_ids if str(qid or "").strip()))
+    qs = db.query(Question).filter(Question.id.in_(unique_ids)).all()
+    found_ids = {str(q.id) for q in qs}
+    missing_ids = [qid for qid in unique_ids if qid not in found_ids]
+    if missing_ids:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Question IDs not found in database: {missing_ids}",
+        )
     return validate_blueprint(qs, payload.rules, payload.question_marks_overrides)
 
 
@@ -336,29 +368,40 @@ def publish_paper(
     teacher: User = Depends(require_teacher),
     db: Session = Depends(get_db),
 ):
-    qs = db.query(Question).filter(Question.id.in_(payload.question_ids)).all()
-    if len(qs) != len(payload.question_ids):
-        raise HTTPException(status_code=400, detail="One or more question IDs not found")
+    if not payload.question_ids:
+        raise HTTPException(status_code=400, detail="Select at least one approved question before publishing.")
+    unique_ids = list(dict.fromkeys(str(qid).strip() for qid in payload.question_ids if str(qid or "").strip()))
+    qs = db.query(Question).filter(Question.id.in_(unique_ids)).all()
+    found_ids = {str(q.id) for q in qs}
+    missing_ids = [qid for qid in unique_ids if qid not in found_ids]
+    if missing_ids:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Question IDs not found in database: {missing_ids}",
+        )
     raw_overrides = payload.question_marks_overrides or {}
     overrides: dict[str, int] = {}
     for k, v in raw_overrides.items():
         if v is None:
             continue
-        iv = int(v)
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Override marks for {k} must be an integer")
         if iv < 1 or iv > 20:
             raise HTTPException(status_code=400, detail=f"Override marks for {k} must be between 1 and 20")
         overrides[k] = iv
 
     rules = payload.rules
     if rules is None:
-        c1 = sum(1 for q in qs if q.type == "MCQ")
-        c2 = sum(1 for q in qs if q.type == "SHORT")
-        c4 = sum(1 for q in qs if q.type == "LONG")
-        dyn_total = sum(overrides.get(q.id, q.marks) for q in qs)
+        c1 = sum(1 for q in qs if str(getattr(q, "type", "") or "").upper() == "MCQ")
+        c2 = sum(1 for q in qs if str(getattr(q, "type", "") or "").upper() == "SHORT")
+        c4 = sum(1 for q in qs if str(getattr(q, "type", "") or "").upper() == "LONG")
+        dyn_total = sum(int(overrides.get(q.id, getattr(q, "marks", None) or 1)) for q in qs)
         scaled_dur = payload.duration_minutes or max(15, round(dyn_total * 1.5))
         rules = {
-            "title": payload.title,
-            "subject": payload.subject,
+            "title": payload.title or "Weekly Board Practice Test",
+            "subject": payload.subject or "Mathematics",
             "target_total_marks": dyn_total,
             "req_1m_mcq": c1,
             "req_2m_short": c2,
@@ -366,21 +409,20 @@ def publish_paper(
             "core_weight_min": 35,
             "core_weight_max": 45,
             "duration_minutes": scaled_dur,
-            "target_batch": payload.batch,
+            "target_batch": payload.batch or "Both",
         }
     check = validate_blueprint(qs, rules, overrides)
     if not check["valid"]:
         raise HTTPException(status_code=400, detail={"errors": check["errors"]})
 
     is_dict = isinstance(rules, dict)
-    title = rules["title"] if is_dict else rules.title
-    duration_minutes = (
-        rules["duration_minutes"]
-        if is_dict
-        else (rules.duration_minutes or max(15, round(check["total_marks"] * 1.5)))
+    title = (rules["title"] if is_dict else rules.title) or payload.title or "Weekly Board Practice Test"
+    duration_minutes = int(
+        (rules["duration_minutes"] if is_dict else rules.duration_minutes)
+        or max(15, round(check["total_marks"] * 1.5))
     )
-    target_batch = rules["target_batch"] if is_dict else rules.target_batch
-    batches = ["Batch A", "Batch B"] if target_batch == "Both" else [target_batch]
+    target_batch = (rules["target_batch"] if is_dict else rules.target_batch) or "Both"
+    batches = ["Batch A", "Batch B"] if target_batch in {"Both", "Both Batches", "All"} else [target_batch]
 
     created_ids = []
     for idx_b, b_name in enumerate(batches):
@@ -388,16 +430,16 @@ def publish_paper(
         pv = PaperVersion(
             id=pid,
             title=title,
-            subject=payload.subject,
+            subject=payload.subject or "Mathematics",
             batch=b_name,
             duration_minutes=duration_minutes,
-            total_marks=check["total_marks"],
+            total_marks=int(check["total_marks"]),
             is_active=True,
             is_completed_batch_test=False,
             published_by=teacher.id,
         )
         db.add(pv)
-        for idx, qid in enumerate(payload.question_ids, start=1):
+        for idx, qid in enumerate(unique_ids, start=1):
             db.add(
                 PaperQuestion(
                     paper_id=pid,

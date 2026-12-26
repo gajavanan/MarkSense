@@ -273,43 +273,68 @@
     };
   }
 
+  function normalizeBatchToken(val) {
+    return String(val || '').trim().toLowerCase().replace('batch ', '').trim();
+  }
+
+  function batchMatchesStudent(paperBatch, stuBatch) {
+    const raw = String(paperBatch || '').trim().toLowerCase();
+    if (!raw || raw === 'all' || raw === 'both' || raw === 'both batches' || raw === 'all batches') return true;
+    return normalizeBatchToken(paperBatch) === normalizeBatchToken(stuBatch);
+  }
+
+  async function refreshAssessments() {
+    try {
+      const remotePapers = await getStudentAssessments();
+      if (Array.isArray(remotePapers)) apiAssessments = remotePapers;
+    } catch {
+      // Offline / unauthenticated fallback keeps seeded local subject papers
+    }
+  }
+
   let availableAssessments = $derived.by(() => {
     const stuBatch = selectedStudent?.batch || selectedBatch;
     const byId = new Map();
 
-    // 1. Newly published teacher papers from localStorage store
-    for (const p of $publishedPapersStore) {
-      if (p.batch === stuBatch || p.batch === 'Both' || p.batch === 'Both Batches') {
-        const durMin = computeEffectiveDurationMinutes(p);
-        byId.set(p.id, {
-          ...p,
-          durationMinutes: durMin,
-          durationSeconds: durMin * 60
-        });
-      }
+    // 1. Papers returned from FastAPI /api/v1/student/assessments (authoritative status & PV_* IDs)
+    for (const p of apiAssessments) {
+      if (!p || !p.id) continue;
+      if (!batchMatchesStudent(p.batch, stuBatch)) continue;
+      const durMin = computeEffectiveDurationMinutes(p);
+      byId.set(String(p.id), {
+        id: String(p.id),
+        title: p.title,
+        subject: p.subject,
+        batch: p.batch,
+        totalMarks: p.total_marks,
+        durationMinutes: durMin,
+        durationSeconds: durMin * 60,
+        attemptStatus: p.attempt_status || 'NOT_STARTED',
+        canAttempt: p.can_attempt !== undefined ? p.can_attempt : true,
+        isPreviousPending: Boolean(p.is_previous_pending),
+        attemptId: p.attempt_id || null,
+        questions: (p.questions || []).map((q, idx) => ({
+          ...q,
+          number: idx + 1,
+          options: q.options || []
+        }))
+      });
     }
 
-    // 2. Papers returned from FastAPI /api/v1/student/assessments
-    for (const p of apiAssessments) {
-      const durMin = computeEffectiveDurationMinutes(p);
-      if (!byId.has(p.id)) {
-        byId.set(p.id, {
-          id: p.id,
-          title: p.title,
-          subject: p.subject,
-          batch: p.batch,
-          totalMarks: p.total_marks,
+    // 2. Newly published teacher papers from shared localStorage store (merged without dropping API papers)
+    for (const p of Array.isArray($publishedPapersStore) ? $publishedPapersStore : []) {
+      if (!p || !p.id) continue;
+      const pStatus = String(p.status || 'PUBLISHED').toUpperCase();
+      if (pStatus !== 'PUBLISHED') continue;
+      if (batchMatchesStudent(p.batch, stuBatch) && !byId.has(String(p.id))) {
+        const durMin = computeEffectiveDurationMinutes(p);
+        byId.set(String(p.id), {
+          ...p,
+          id: String(p.id),
           durationMinutes: durMin,
           durationSeconds: durMin * 60,
-          attemptStatus: p.attempt_status || 'NOT_STARTED',
-          canAttempt: p.can_attempt !== undefined ? p.can_attempt : true,
-          isPreviousPending: Boolean(p.is_previous_pending),
-          attemptId: p.attempt_id || null,
-          questions: (p.questions || []).map((q, idx) => ({
-            ...q,
-            number: idx + 1,
-            options: q.options || []
-          }))
+          attemptStatus: p.attemptStatus || 'NOT_STARTED',
+          canAttempt: true
         });
       }
     }
@@ -433,7 +458,51 @@
   let remainingSeconds = $state(1800);
   let timerInterval = null;
 
+  function normalizeMcqOptions(q) {
+    if (!q) return [];
+    const rawOpts = q.options;
+    let list = [];
+    if (Array.isArray(rawOpts)) {
+      list = rawOpts.map((o) => String(o ?? '').trim()).filter(Boolean);
+    } else if (typeof rawOpts === 'string' && rawOpts.trim()) {
+      try {
+        const parsed = JSON.parse(rawOpts);
+        if (Array.isArray(parsed)) {
+          list = parsed.map((o) => String(o ?? '').trim()).filter(Boolean);
+        }
+      } catch {
+        list = rawOpts.split('\n').map((o) => o.trim()).filter(Boolean);
+      }
+    }
+    if (list.length >= 4) return list.slice(0, 4);
+    const ans = String(q.correct_answer || q.answer_key || q.answerKey || '').trim();
+    const seen = new Set(list.map((o) => o.toLowerCase()));
+    if (ans && !seen.has(ans.toLowerCase())) {
+      list.unshift(ans);
+      seen.add(ans.toLowerCase());
+    }
+    const fallbacks = [
+      'Cannot be determined from the given data',
+      'None of the above',
+      'Both values are equal to zero',
+      'Half of the correct value'
+    ];
+    for (const d of fallbacks) {
+      if (list.length >= 4) break;
+      if (!seen.has(d.toLowerCase())) {
+        list.push(d);
+        seen.add(d.toLowerCase());
+      }
+    }
+    const labels = ['(A)', '(B)', '(C)', '(D)'];
+    const hasPrefix = list.some((o) => /^\(?[A-D][).:]/i.test(o));
+    return hasPrefix ? list.slice(0, 4) : list.slice(0, 4).map((o, i) => `${labels[i]} ${o}`);
+  }
+
   let currentQuestion = $derived(assignedPaper.questions[currentIndex] || assignedPaper.questions[0]);
+  let currentMcqOptions = $derived(
+    currentQuestion?.type === 'MCQ' ? normalizeMcqOptions(currentQuestion) : []
+  );
 
   function loadFromStorage() {
     if (typeof window === 'undefined') return;
@@ -815,12 +884,7 @@
 
   onMount(async () => {
     loadFromStorage();
-    try {
-      const remotePapers = await getStudentAssessments();
-      if (Array.isArray(remotePapers)) apiAssessments = remotePapers;
-    } catch {
-      // Offline / unauthenticated fallback keeps seeded local subject papers
-    }
+    await refreshAssessments();
     timerInterval = setInterval(() => {
       if (attemptState.expiresAt && !attemptState.submitted) {
         syncRemaining();
@@ -839,7 +903,10 @@
     <div class="flex flex-wrap gap-2">
       <button
         type="button"
-        onclick={() => (studentTab = 'overview')}
+        onclick={() => {
+          studentTab = 'overview';
+          refreshAssessments();
+        }}
         class="px-4 py-2 rounded-lg text-sm font-medium shadow-sm transition-all cursor-pointer {studentTab === 'overview'
           ? 'bg-indigo-600 text-white border border-indigo-600'
           : 'bg-white text-slate-700 border border-slate-200 hover:bg-indigo-50/70 hover:border-indigo-200'}"
@@ -1464,7 +1531,7 @@
 
         {#if currentQuestion.type === 'MCQ'}
           <div class="space-y-2.5">
-            {#each currentQuestion.options as opt}
+            {#each currentMcqOptions as opt}
               {@const selected = attemptState.answers[currentQuestion.id] === opt}
               <label
                 class="flex items-center gap-3 p-3.5 rounded-xl border cursor-pointer transition-colors {selected

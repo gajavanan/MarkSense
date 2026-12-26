@@ -580,6 +580,16 @@ export async function generateSmartPaperAi(payload) {
   return res.data;
 }
 
+export async function publishSmartPaperAi(payload) {
+  const res = await apiClient.post('/ai/smart-paper/publish', payload);
+  return res.data;
+}
+
+export async function publishTeacherPaper(payload) {
+  const res = await apiClient.post('/teacher/papers/publish', payload);
+  return res.data;
+}
+
 export async function getTeacherInsightsAi(payload) {
   const res = await apiClient.post('/ai/insights', payload);
   return res.data;

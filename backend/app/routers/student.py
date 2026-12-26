@@ -31,7 +31,7 @@ from app.ai_evaluator import (
 from app.security import require_student
 from app.redis_queue import schedule_deadline
 from app.worker import finalize_attempt_in_db
-from app.analytics import compute_topic_estimate, generate_practice_recommendations
+from app.analytics import compute_topic_estimate, generate_practice_recommendations, ensure_mcq_options
 
 router = APIRouter(prefix="/student", tags=["Student"])
 
@@ -50,16 +50,34 @@ def _effective_duration_minutes(total_marks: int, stored_duration: int | None) -
     return max(stored, min_scaled)
 
 
+def _normalize_batch_token(val: Optional[str]) -> str:
+    return str(val or "").strip().lower().replace("batch ", "").strip()
+
+
+def _batch_matches(paper_batch: Optional[str], student_batch: Optional[str]) -> bool:
+    pb_raw = str(paper_batch or "").strip().lower()
+    if pb_raw in {"all", "both", "both batches", "all batches"}:
+        return True
+    pb_tok = _normalize_batch_token(paper_batch)
+    sb_tok = _normalize_batch_token(student_batch)
+    if not pb_tok or pb_tok in {"all", "both", "both batches"}:
+        return True
+    return pb_tok == sb_tok
+
+
 def _serialize_student_papers(db: Session, batch: str, student_id: str | None = None):
-    active_papers = (
+    all_active = (
         db.query(PaperVersion)
-        .filter(
-            PaperVersion.is_active == True,
-            PaperVersion.batch.in_([batch, "Both", "Both Batches"]),
-        )
+        .filter(PaperVersion.is_active == True)
         .order_by(PaperVersion.created_at.desc())
         .all()
     )
+    active_papers = [
+        p
+        for p in all_active
+        if str(getattr(p, "status", None) or "PUBLISHED").strip().upper() == "PUBLISHED"
+        and _batch_matches(p.batch, batch)
+    ]
     assigned_out = []
     for idx, p in enumerate(active_papers):
         pqs = (
@@ -113,9 +131,10 @@ def _serialize_student_papers(db: Session, batch: str, student_id: str | None = 
                         marks=int(pq.marks_override if getattr(pq, "marks_override", None) is not None else pq.question.marks),
                         difficulty=pq.question.difficulty,
                         prompt=pq.question.prompt,
-                        options=pq.question.options,
+                        options=ensure_mcq_options(pq.question.type, pq.question.options, pq.question.answer_key),
                     )
                     for pq in pqs
+                    if pq.question is not None
                 ],
             )
         )
@@ -128,6 +147,55 @@ def student_assessments(
     db: Session = Depends(get_db),
 ):
     return _serialize_student_papers(db, student.batch, student.id)
+
+
+@router.get("/assessments/{paper_id}", response_model=StudentPaperOut)
+def student_assessment_detail(
+    paper_id: str,
+    student: User = Depends(require_student),
+    db: Session = Depends(get_db),
+):
+    matches = _serialize_student_papers(db, student.batch, student.id)
+    found = next((p for p in matches if p.id == paper_id), None)
+    if found:
+        return found
+    paper = db.query(PaperVersion).filter(PaperVersion.id == paper_id).first()
+    if not paper:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+    pqs = (
+        db.query(PaperQuestion)
+        .filter(PaperQuestion.paper_id == paper.id)
+        .order_by(PaperQuestion.order_index)
+        .all()
+    )
+    eff_dur = _effective_duration_minutes(paper.total_marks, paper.duration_minutes)
+    return StudentPaperOut(
+        id=paper.id,
+        title=paper.title,
+        subject=paper.subject,
+        batch=paper.batch,
+        duration_minutes=eff_dur,
+        total_marks=paper.total_marks,
+        attempt_status="NOT_STARTED",
+        can_attempt=True,
+        is_previous_pending=False,
+        attempt_id=None,
+        questions=[
+            StudentQuestionOut(
+                id=pq.question.id,
+                subject=pq.question.subject,
+                chapter=pq.question.chapter,
+                topic=pq.question.topic,
+                type=pq.question.type,
+                marks=int(pq.marks_override if getattr(pq, "marks_override", None) is not None else pq.question.marks),
+                difficulty=pq.question.difficulty,
+                prompt=pq.question.prompt,
+                options=ensure_mcq_options(pq.question.type, pq.question.options, pq.question.answer_key),
+            )
+            for pq in pqs
+            if pq.question is not None
+        ],
+    )
 
 
 @router.get("/dashboard")

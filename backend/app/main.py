@@ -44,17 +44,27 @@ def _ensure_evaluation_columns():
         if "marks_override" not in pq_cols:
             alters.append("ALTER TABLE paper_questions ADD COLUMN marks_override INTEGER")
 
+    if "paper_versions" in tables:
+        pv_cols = {c["name"] for c in inspector.get_columns("paper_versions")}
+        if "status" not in pv_cols:
+            alters.append("ALTER TABLE paper_versions ADD COLUMN status VARCHAR DEFAULT 'PUBLISHED'")
+
     if "questions" in tables:
         q_cols = {c["name"] for c in inspector.get_columns("questions")}
+        if "marks" not in q_cols:
+            alters.append("ALTER TABLE questions ADD COLUMN marks INTEGER DEFAULT 1")
         if "source" not in q_cols:
             alters.append("ALTER TABLE questions ADD COLUMN source VARCHAR DEFAULT 'manual'")
         if "is_core_topic" not in q_cols:
             alters.append("ALTER TABLE questions ADD COLUMN is_core_topic BOOLEAN DEFAULT 0")
 
     if alters:
-        with engine.begin() as conn:
-            for stmt in alters:
-                conn.execute(text(stmt))
+        for stmt in alters:
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text(stmt))
+            except Exception as exc:
+                print(f"[Migration skipped] {stmt}: {exc}")
 
 
 @asynccontextmanager
